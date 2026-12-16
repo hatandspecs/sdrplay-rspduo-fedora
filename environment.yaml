@@ -1,0 +1,23 @@
+# Conda environment for the RSPduo tools in this folder:
+#   install_sdrplay_fedora.sh builds the SoapySDRPlay3 module into it,
+#   spectrum_viewer/ runs in it.
+# The SDRplay API itself is installed system-wide by SDRplay's installer
+# (its service runs as root under systemd); everything else lives here.
+#
+#   conda env create -f environment.yaml
+name: sdrplay_rspduo
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - soapysdr          # library, SoapySDRUtil and the Python bindings
+  - numpy
+  - scipy
+  - aiohttp
+  - cmake
+  - make
+  - cxx-compiler
+  - c-compiler
+  - git
+  - pytest
+  - pip
