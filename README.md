@@ -1,7 +1,7 @@
-# SDRplay RSPduo: documents, Fedora install, spectrum viewer
+# SDRplay RSPduo: documents and Fedora install
 
-Vendor documents for the SDRplay RSPduo receive SDR, an install-and-test
-script for Fedora, and a browser spectrum viewer and receiver. The radio
+Vendor documents for the SDRplay RSPduo receive SDR, and install-and-test
+scripts for Fedora that end in SDR++ running the radio. The radio
 is the receiver for the 915 MHz weak-signal listener in
 `mesh-geo-analysis` (see `docs/MESH-WEAK-SIGNAL-TECHNIQUES.md`, "Hardware and
 first light").
@@ -23,13 +23,13 @@ the SoapySDR driver and SDR++, connect antennas, run SDR++.
 **Needs:** `sudo` and `git`. Everything comes from Fedora's packages
 except SDRplay's API, which SDRplay distributes, and the SoapySDRPlay3
 driver, which is built from source. Conda is not needed for this path;
-it is used only by the optional browser viewer at the end.
+it is used only by the optional conda install at the end.
 
 Every command below runs from the repository root:
 
 ```bash
-git clone https://github.com/hatandspecs/sdrplay-rspduo-docs.git   # or an existing clone
-cd sdrplay-rspduo-docs
+git clone https://github.com/hatandspecs/sdrplay-rspduo-fedora.git   # or an existing clone
+cd sdrplay-rspduo-fedora
 ```
 
 ### 1. Plug in the radio and check that Fedora sees it
@@ -217,19 +217,16 @@ First signals that are on the air nearly everywhere: FM broadcast (88 to
 Gqrx works through the same driver as a second SoapySDR receiver:
 `sudo dnf install gqrx`, then device string `soapy=0,driver=sdrplay`.
 
-### Optional: conda env and the browser viewer
+### Optional: the conda env
 
 ```bash
 ./install_sdrplay_fedora.sh      # without --system-only: adds the conda env (needs conda)
-conda run -n sdrplay_rspduo python spectrum_viewer/viewer.py               # open http://127.0.0.1:8073/
-conda run -n sdrplay_rspduo python spectrum_viewer/viewer.py --source sim  # no radio needed
 ```
 
 The full run builds the conda env `sdrplay_rspduo` and its own copy of
-the driver, for the repository's browser viewer and Python tests. The
-viewer reaches the radio through the env's SoapySDR from Python, which
-is the path failing on this machine as of 2026-12-19; `--source sim`
-gives simulated stations around 98 MHz without the radio.
+the driver, for reading the radio from Python. Opening the radio from
+Python in that env fails on this machine as of 2026-12-19
+(`SoapySDR::Device::make() no match`); that work is deferred.
 
 ## Ready-made receivers: SDR++ and Gqrx
 
@@ -238,8 +235,8 @@ SDRplay support because the SDRplay API is closed source. SDR++ and Gqrx
 reach radios through SoapySDR, so `install_sdr_apps_fedora.sh` builds
 SoapySDRPlay3 against Fedora's system SoapySDR and installs it to
 `/usr/local/lib64/SoapySDR/modules0.8`, a path Fedora's SoapySDR searches
-and dnf does not own. The conda env keeps its own copy for the spectrum
-viewer: SoapySDR loads modules only from its own install root. The build
+and dnf does not own. The conda env keeps its own copy for Python:
+SoapySDR loads modules only from its own install root. The build
 runs with conda removed from the PATH, since CMake would otherwise pick up
 the env's SoapySDR and compilers.
 
@@ -265,10 +262,9 @@ string `soapy=0,driver=sdrplay`.
 | `sdrpp_enable_soapy.sh` | Adds the SoapySDR source to SDR++'s config, which Fedora's default config leaves out |
 | `install_sdr_apps_fedora.sh` | Installs SoapySDR and SDR++ from Fedora and builds the SoapySDR driver for the system SoapySDR |
 | `sdrplay_selftest.c` | C test against the SDRplay API: version, device list, single-tuner then dual-tuner streaming, sample rates, dropped data, bias-T off |
-| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, numpy, scipy, aiohttp, pytest |
+| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, numpy, scipy |
 | `docs/` | My own notes: [fedora-usb.md](docs/fedora-usb.md) |
 | `refs/` | SDRplay's documents and Linux API installer (gitignored; table below) |
-| `spectrum_viewer/` | Browser spectrum viewer and receiver (below) |
 | `build/` | Created by the install script: SoapySDRPlay3 source and the compiled self-test |
 
 Vendor documents, in `refs/`, which is gitignored: SDRplay's files are
@@ -290,20 +286,23 @@ with the upload prefix removed.
 ## The software stack
 
 ```
-browser (index.html)  <-WebSocket->  viewer.py  (conda env)
-                                        |
-                                     SoapySDR  (conda env, open source)
-                                        |
-                              SoapySDRPlay3 module  (built into the env, MIT)
-                                        |
-                           libsdrplay_api.so.3  (/usr/local/lib, closed)
-                                        |
-                           sdrplay_apiService  (systemd, root, closed)
-                                        |
-                                     RSPduo (USB 1df7:3020)
+SDR++  (Fedora sdrpp)                    Python  (conda env, deferred)
+   |                                        |
+SoapySDR  (Fedora, open source)          SoapySDR  (conda env)
+   |                                        |
+SoapySDRPlay3  (/usr/local/lib64, MIT)   SoapySDRPlay3  (built into the env)
+   |                                        |
+   +-------------------+--------------------+
+                       |
+            libsdrplay_api.so.3  (/usr/local/lib, closed)
+                       |
+            sdrplay_apiService  (systemd, root, closed)
+                       |
+            RSPduo (USB 1df7:3020)
 ```
 
-Everything above the API library is open and lives in the conda env.
+Everything above the API library is open source. SoapySDRPlay3 is MIT
+licensed and built from source for each SoapySDR that uses it.
 The API library and its service come from SDRplay's installer and are
 system-wide, because the service runs as root under systemd.
 
@@ -373,80 +372,3 @@ single-tuner test runs before the dual-tuner test on purpose: with API
 3.15 on Linux, dual-tuner mode has been reported to fail when it is the
 first thing opened after the service starts, and single tuner first is
 the known workaround.
-
-## Spectrum viewer
-
-`spectrum_viewer/viewer.py` serves a page at `http://127.0.0.1:8073/`.
-It listens on localhost only; `--host` changes that, and the page is an
-unauthenticated control surface for the radio.
-
-| Control | Action |
-|---|---|
-| Mouse wheel | Zoom around the cursor, down to 64 FFT bins across the screen |
-| Drag | Pan within the captured span |
-| Click | Tune the receiver (VFO) there, snapped to the step |
-| Double-click | Move the hardware tuner's center there |
-| Left and right arrow keys | Step the VFO |
-| Band buttons | Move the tuner by 0.8 of the span |
-| Tune MHz box | Tune anywhere; the tuner recenters if the frequency is outside the span |
-| Mode | WFM, NFM, AM, USB, LSB |
-| Gain sliders | Built from the driver's gain list. On the RSPduo, `IFGR` and `RFGR` are gain *reductions*: higher means less gain. `IFGR` is disabled while IF AGC is on |
-| Floor and Range | Color scale of the waterfall and vertical scale of the trace, in dBFS |
-
-Display: the top trace is the spectrum in dBFS (0 dB is a full-scale
-tone), averaged over recent rows; where several FFT bins share a screen
-pixel the trace shows the strongest, so a narrow carrier is not averaged
-away. The waterfall is one blue hue from dark (weak) to light (strong),
-newest row at the top, about 20 s of history at 25 rows per second. The
-orange line is the VFO, the shaded band the demodulator's passband, and
-the level readout is the strongest bin inside that passband. Retuning
-the hardware clears the waterfall, because old rows would sit at the
-wrong frequencies.
-
-Default settings: 2.048 MS/s, 8192-point FFT (250 Hz per bin), 98.0 MHz.
-`--rate`, `--nfft`, `--freq`, `--antenna` and `--args` change them; `--args`
-takes any SoapySDR device string, so another SoapySDR radio works the
-same way.
-
-### Signal chain
-
-```
-IQ at 2.048 MS/s -> mix VFO to 0 Hz -> lowpass, /8 -> 256 kHz
-    WFM: discriminator, 75 us de-emphasis, lowpass 15 kHz, /8 -> audio
-    NFM: lowpass 8 kHz, /8, discriminator (5 kHz deviation = full scale), lowpass 3.5 kHz
-    AM:  lowpass 5 kHz, /8, envelope, DC removal, AGC
-    USB: lowpass 4 kHz, /8, complex band-pass +300 to +3000 Hz, real part, AGC
-    LSB: as USB, band-pass -3000 to -300 Hz
-audio: 32 kHz, 16-bit, sent to the browser and played with Web Audio
-```
-
-Audio starts with the Start audio button, because browsers allow sound
-only after a click. The bias-T is forced off when the radio opens and the
-viewer has no control for it: DC on tuner 2's port destroys the 915 MHz
-SAW filters.
-
-The DSP uses about 0.37 s of one CPU core per second of IQ at
-2.048 MS/s.
-
-### Tests
-
-```bash
-cd spectrum_viewer && conda run -n sdrplay_rspduo python -m pytest -q test_dsp.py
-```
-
-On synthetic signals: each mode recovers a 1 kHz test tone with the peak
-more than 20 dB above everything else between 100 Hz and 8 kHz; the USB
-demodulator rejects a lower-sideband signal by more than 40 dB;
-two-tone SSB keeps both pitches; a full-scale tone reads 0 dB; filters
-give identical output whatever the block size. The viewer was also
-checked end to end against the simulator: 25 rows per second, continuous
-audio at the right pitch in every mode, and click, wheel, drag and
-double-click driven through headless Chrome.
-
-### Simulator
-
-`--source sim` replaces the radio with stations at fixed frequencies:
-AM 97.3, WFM 97.5 and 98.1, USB 97.7, LSB 98.4, NFM 98.55, and a few on
-14.230 (USB), 7.200 (LSB) and 146.520 MHz (NFM). They carry test tones,
-not program audio. One second of signal is built per tuner frequency and
-looped, so each retune of the simulator takes about 2 s.

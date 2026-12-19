@@ -1,22 +1,23 @@
 # AGENTS.md — SDRplay RSPduo on Fedora
 
 Install, test and use an SDRplay RSPduo on Fedora: two install scripts, a
-C self-test against the SDRplay API, a browser spectrum viewer, my notes in
+C self-test against the SDRplay API, my notes in
 `docs/`, and SDRplay's documents in `refs/`. The RSPduo is the receiver for
 the 915 MHz weak-signal listener in `mesh-geo-analysis`
 (`docs/MESH-WEAK-SIGNAL-TECHNIQUES.md`, "Hardware and first light"). The
 first-light write-up is `_articles/rspduo-first-light-2026-12.md` in
 `hamradio-source`, `published: false`.
 
-The repository is to be renamed `sdrplay-rspduo-fedora`, along with
-related upstream and downstream names, at a later time (the user's
-decision, 2026-12-19). Keep the current name until then.
+The repository was renamed from `sdrplay-rspduo-docs` to
+`sdrplay-rspduo-fedora` on 2026-12-19, locally and on GitHub (GitHub
+redirects the old URL). Related upstream and downstream names are to be
+renamed later, at the user's decision.
 
 ## Start here
 
 | Read | For |
 |---|---|
-| `README.md` | Quick start (five steps), install details, tests, the viewer |
+| `README.md` | Quick start (six steps), install details, tests |
 | `install_sdrplay_fedora.sh` | SDRplay API, SELinux label, conda env and its driver, tests |
 | `install_sdr_apps_fedora.sh` | SoapySDR and SDR++ from dnf (Gqrx dropped 2026-12-19: one program for first light), the system SoapySDR driver, tests |
 | `docs/fedora-usb.md` | What `lsusb` shows for the radio and how to read it |
@@ -34,7 +35,7 @@ decision, 2026-12-19). Keep the current name until then.
   test. The driver says that when the API returns no available devices;
   the working guess is that the service had not yet released the radio.
   The capture now retries up to 10 times and prints the attempt that
-  worked. Not yet rerun. `sdrpp` is not installed yet. Both install scripts need
+  worked. The rerun failed all 10 (below). Both install scripts need
   the user's sudo password and the SDRplay installer is interactive, so
   the user runs them and pastes the output back. Quick-start steps 1
   (USB) and 2 (download) were run by the user 2026-12-19; the download
@@ -46,6 +47,16 @@ decision, 2026-12-19). Keep the current name until then.
   SDR++, Gqrx (via gr-osmosdr), SDRangel (`libinputsoapysdr.so`) and
   Quisk; CubicSDR and SigDigger are in neither Fedora nor Flathub.
   Custom Python control of the radio is deferred.
+- **The browser spectrum viewer was removed 2026-12-19**, at the user's
+  call: SDR++ does everything it did, and it had only ever run on its
+  simulator, since it opened the radio through the failing conda Python
+  path. It is in git history (`spectrum_viewer/`, commit 662ab90).
+- **Lead for the Python work, untested:** Fedora packages
+  `python3-SoapySDR` 0.8.1, the same SoapySDR that SDR++ uses here and
+  that sees the radio. Plain `python3` with it may open the RSPduo and
+  sidestep the conda failure. The user chose conda for the build on
+  2026-12-16, so moving to a dnf Python package is the user's call, not
+  a default.
 - **The quick start uses `--system-only`** (added 2026-12-19): API,
   SELinux and the C self-test compiled with Fedora's `gcc`, no conda.
   Checked with a fake `lsusb` hiding the radio: software rows pass.
@@ -73,7 +84,7 @@ decision, 2026-12-19). Keep the current name until then.
   reach the RSPduo only through SoapySDR plus a SoapySDRPlay3 build.
 - **There are two copies of the SoapySDRPlay3 driver on purpose.**
   SoapySDR loads modules only from its own install root. The conda env
-  `sdrplay_rspduo` (viewer, self-tests) gets one from
+  `sdrplay_rspduo` (Python, deferred) gets one from
   `install_sdrplay_fedora.sh`; Fedora's system SoapySDR (SDR++, Gqrx)
   gets one in `/usr/local/lib64/SoapySDR/modules0.8` from
   `install_sdr_apps_fedora.sh`. Fedora's SoapySDR 0.8.1 searches that

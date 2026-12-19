@@ -11,7 +11,7 @@
 # (/usr/local/lib64/SoapySDR/modules0.8). Nothing dnf owns is overwritten.
 #
 # This is separate from the conda-env driver that install_sdrplay_fedora.sh
-# builds for the spectrum viewer: SoapySDR loads modules only from its own
+# builds for Python: SoapySDR loads modules only from its own
 # install root, so the env and the system each need their own copy.
 #
 # Prerequisite: the SDRplay API and its service, from

@@ -279,11 +279,7 @@ fi
 step "Summary"
 if [ "$FAILS" -eq 0 ]; then
     echo "  all checks passed"
-    if [ "$SYSTEM_ONLY" -eq 1 ]; then
-        echo "  next: $HERE/install_sdr_apps_fedora.sh"
-    else
-        echo "  viewer: conda run -n $ENV_NAME python $HERE/spectrum_viewer/viewer.py"
-    fi
+    echo "  next: $HERE/install_sdr_apps_fedora.sh"
 else
     echo "  $FAILS check(s) failed"
 fi
