@@ -1,5 +1,5 @@
 build/
 __pycache__/
 .pytest_cache/
-*.pdf
-*.run
+# Vendor documents and the SDRplay installer: not redistributed
+refs/

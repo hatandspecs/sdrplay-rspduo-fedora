@@ -19,6 +19,9 @@
 #   ./install_sdrplay_fedora.sh              install what is missing, then test
 #   ./install_sdrplay_fedora.sh --test-only  run the tests only
 #   ./install_sdrplay_fedora.sh --reinstall  rerun the API installer and rebuild
+#   ./install_sdrplay_fedora.sh --system-only  API, SELinux and the C self-test
+#       only: no conda env, no conda driver, no Python test. Enough for SDR++
+#       and Gqrx, which install_sdr_apps_fedora.sh sets up next.
 #   SOAPY_REF=master ./install_sdrplay_fedora.sh   build a different
 #       SoapySDRPlay3 ref (master carries sample-aligned dual-tuner streams)
 #
@@ -26,7 +29,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUN_FILE="$HERE/SDRplay_RSP_API-Linux-3.15.2.run"
+RUN_FILE="$HERE/refs/SDRplay_RSP_API-Linux-3.15.2.run"
 RUN_SHA256="3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408a6d6987af382fe3"
 API_LIB=/usr/local/lib/libsdrplay_api.so.3.15
 SOAPY_REPO=https://github.com/pothosware/SoapySDRPlay3
@@ -37,11 +40,13 @@ RSPDUO_USB=1df7:3020
 
 TEST_ONLY=0
 REINSTALL=0
+SYSTEM_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --test-only) TEST_ONLY=1 ;;
         --reinstall) REINSTALL=1 ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        --system-only) SYSTEM_ONLY=1 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
 done
@@ -60,12 +65,18 @@ step "Preflight"
 [ "$(id -u)" -ne 0 ] || die "run as your normal user, not root (sudo is called where needed)"
 [ "$(uname -m)" = x86_64 ] || die "this script handles x86_64 only (found $(uname -m))"
 grep -q '^ID=fedora' /etc/os-release || echo "  note: not Fedora; continuing anyway"
-command -v conda >/dev/null || die "conda not found"
-[ -n "$ENV_NAME" ] || die "could not read the env name from environment.yaml"
+if [ "$SYSTEM_ONLY" -eq 0 ]; then
+    command -v conda >/dev/null || die "conda not found (or use --system-only)"
+    [ -n "$ENV_NAME" ] || die "could not read the env name from environment.yaml"
+fi
 for t in lsusb systemctl sha256sum; do
     command -v "$t" >/dev/null || die "$t not found (dnf install usbutils systemd coreutils)"
 done
-echo "  env: $ENV_NAME   SoapySDRPlay3 ref: $SOAPY_REF"
+if [ "$SYSTEM_ONLY" -eq 1 ]; then
+    echo "  system only: API, SELinux, C self-test (no conda)"
+else
+    echo "  env: $ENV_NAME   SoapySDRPlay3 ref: $SOAPY_REF"
+fi
 
 # ---------------------------------------------------------------- install
 if [ "$TEST_ONLY" -eq 0 ]; then
@@ -112,6 +123,7 @@ EOF
     sudo systemctl enable sdrplay >/dev/null 2>&1 || true
     sudo systemctl restart sdrplay
 
+  if [ "$SYSTEM_ONLY" -eq 0 ]; then
     step "3. Conda env '$ENV_NAME'"
     envs="$(conda env list | awk '{print $1}')"
     if grep -qx "$ENV_NAME" <<<"$envs"; then
@@ -137,6 +149,7 @@ EOF
         -DLIBSDRPLAY_LIBRARIES=/usr/local/lib/libsdrplay_api.so.3 >/dev/null \
         && cmake --build '$src/build' -j\"\$(nproc)\" >/dev/null \
         && cmake --install '$src/build' | grep -v Up-to-date"
+  fi
 fi
 
 # ---------------------------------------------------------------- tests
@@ -152,8 +165,9 @@ if grep -q 'libsdrplay_api.so.3 ' <<<"$ldcache"; then
 else
     fail "libsdrplay_api.so.3 not in the linker cache (sudo ldconfig)"
 fi
-soapy_info="$(in_env SoapySDRUtil --info 2>/dev/null || true)"
-if grep -q 'factories.*sdrplay' <<<"$soapy_info"; then
+if [ "$SYSTEM_ONLY" -eq 1 ]; then
+    skip "conda env driver (--system-only)"
+elif grep -q 'factories.*sdrplay' <<<"$(in_env SoapySDRUtil --info 2>/dev/null || true)"; then
     pass "SoapySDR in '$ENV_NAME' loads the sdrplay driver"
 else
     fail "SoapySDR does not list the sdrplay driver (rerun without --test-only)"
@@ -161,7 +175,8 @@ fi
 
 selftest="$BUILD_DIR/sdrplay_selftest"
 mkdir -p "$BUILD_DIR"
-if in_env bash -c "\${CC:-gcc} -O2 -Wall -o '$selftest' '$HERE/sdrplay_selftest.c' \
+if [ "$SYSTEM_ONLY" -eq 1 ]; then cc_run() { env -u CC PATH=/usr/bin:/usr/sbin "$@"; }; else cc_run() { in_env "$@"; }; fi
+if cc_run bash -c "\${CC:-gcc} -O2 -Wall -o '$selftest' '$HERE/sdrplay_selftest.c' \
         -I/usr/local/include -L/usr/local/lib -lsdrplay_api \
         -Wl,-rpath,/usr/local/lib"; then
     pass "self-test compiled"
@@ -186,6 +201,9 @@ else
         *) fail "C self-test (exit $rc)" ;;
     esac
 
+    if [ "$SYSTEM_ONLY" -eq 1 ]; then
+    skip "conda SoapySDR enumeration and Python capture (--system-only)"
+    else
     echo "  -- SoapySDR enumeration"
     found="$(in_env SoapySDRUtil --find="driver=sdrplay" 2>&1 || true)"
     sed 's/^/  | /' <<<"$found"
@@ -203,7 +221,21 @@ import numpy as np
 import SoapySDR
 from SoapySDR import SOAPY_SDR_RX, SOAPY_SDR_CF32
 
-dev = SoapySDR.Device({"driver": "sdrplay"})
+# Right after another program releases the radio, the API service can
+# report no devices for a moment, and Device() then fails with "no match"
+# (seen 2026-12-19, straight after the enumeration test). Retry, and say
+# how many attempts it took.
+dev = None
+for attempt in range(1, 11):
+    try:
+        dev = SoapySDR.Device({"driver": "sdrplay"})
+        break
+    except RuntimeError as e:
+        print(f"  | open attempt {attempt}: {e}")
+        time.sleep(1.0)
+if dev is None:
+    sys.exit("SoapySDR could not open the RSPduo in 10 attempts")
+print(f"  | opened on attempt {attempt}")
 info = dev.getHardwareInfo()
 print("  | hardware:", dict(info))
 print("  | antennas:", list(dev.listAntennas(SOAPY_SDR_RX, 0)))
@@ -241,12 +273,17 @@ EOF
     rc=$?
     set -e
     if [ $rc -eq 0 ]; then pass "Python capture"; else fail "Python capture (exit $rc)"; fi
+    fi
 fi
 
 step "Summary"
 if [ "$FAILS" -eq 0 ]; then
     echo "  all checks passed"
-    echo "  viewer: conda run -n $ENV_NAME python $HERE/spectrum_viewer/viewer.py"
+    if [ "$SYSTEM_ONLY" -eq 1 ]; then
+        echo "  next: $HERE/install_sdr_apps_fedora.sh"
+    else
+        echo "  viewer: conda run -n $ENV_NAME python $HERE/spectrum_viewer/viewer.py"
+    fi
 else
     echo "  $FAILS check(s) failed"
 fi
