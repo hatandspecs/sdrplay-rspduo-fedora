@@ -21,6 +21,7 @@ renamed later, at the user's decision.
 | `install_sdrplay_fedora.sh` | SDRplay API, SELinux label, conda env and its driver, tests |
 | `install_sdr_apps_fedora.sh` | SoapySDR and SDR++ from dnf (Gqrx dropped 2026-12-19: one program for first light), the system SoapySDR driver, tests |
 | `docs/fedora-usb.md` | What `lsusb` shows for the radio and how to read it |
+| `python-scanner/README.md` | The Python FM radio and band scanner: page, groups, internals, tests (directory renamed from `python/` on 2026-12-19) |
 | `refs/` | Vendor PDFs and the API installer; gitignored |
 
 ## Where it stands (2026-12-19)
@@ -32,10 +33,9 @@ renamed later, at the user's decision.
   built, C self-test passed on one tuner and on both (0 gaps), SoapySDR
   enumerated the radio. The Python capture failed with
   `SoapySDR::Device::make() no match`, one second after the enumeration
-  test. The driver says that when the API returns no available devices;
-  the working guess is that the service had not yet released the radio.
-  The capture now retries up to 10 times and prints the attempt that
-  worked. The rerun failed all 10 (below). Both install scripts need
+  test. Cause, found 2026-12-19: Python must name the RSPduo mode
+  (`driver=sdrplay,mode=ST`); see the conda Python bullet below. The
+  capture now opens that way; not yet rerun. Both install scripts need
   the user's sudo password and the SDRplay installer is interactive, so
   the user runs them and pastes the output back. Quick-start steps 1
   (USB) and 2 (download) were run by the user 2026-12-19; the download
@@ -46,11 +46,122 @@ renamed later, at the user's decision.
   `sdrpp`). Of the SoapySDR wiki's graphical platforms, Fedora 45 has
   SDR++, Gqrx (via gr-osmosdr), SDRangel (`libinputsoapysdr.so`) and
   Quisk; CubicSDR and SigDigger are in neither Fedora nor Flathub.
-  Custom Python control of the radio is deferred.
 - **The browser spectrum viewer was removed 2026-12-19**, at the user's
   call: SDR++ does everything it did, and it had only ever run on its
   simulator, since it opened the radio through the failing conda Python
   path. It is in git history (`spectrum_viewer/`, commit 662ab90).
+- **Python programs added 2026-12-19.** `fm_radio.py 93.7` played music
+  from the radio on 2026-12-19, run by path from `(base)`. The scanner
+  opened the radio the same day and locked on 120.000 MHz (5 x 24 MHz,
+  a reference harmonic) for good; it had not yet completed a sweep on the
+  radio, so real sweep time is still unmeasured. Since then, at the user's
+  request: AM and FM broadcast bands (WFM demod in `demod.py`, locked at
+  1 MS/s), four hold modes, ◀ ▶ seek and ◀◀ ▶▶ scan with a cursor,
+  direct tuning by typed MHz, a typed and per-row skip list, a
+  steady-carrier release rule, harmonic lockouts on every channel that is
+  a multiple of 24 MHz, and one-window bands centered on themselves
+  (preselector). 20 tests pass on `SimRadio`. None of this has run on the
+  radio yet. DSP is NumPy and `scipy.signal` at the user's request
+  (generally regarded packages, not hand-rolled).
+- **The scanner never changes the sample rate after startup** (since
+  2026-12-19). The first live run died with `sdrplay_api_Update ...
+  ServiceNotResponding` then `readStream returned -1`, after switching
+  8 MS/s to 250 kS/s and back on each stop. Stops now channelize the
+  8 MS/s stream in software (`demod.Channelizer`); only tuner positions
+  retune, and `SoapyRadio.tune` skips a repeat frequency. Do not
+  reintroduce per-stop rate or bandwidth changes. A read error restarts
+  the stream, and the scanner thread reports and retries instead of
+  dying.
+- **Tier 2 live tests ran once, 2026-12-19, 6 of 6 passed** with the
+  user's one-time permission (`test_live.py`, `RSPDUO_LIVE=1`). Measured:
+  - 8.08 MS/s sustained;
+  - 144.000 MHz harmonic at 22 dB;
+  - 29 ms median per tuner position (28 ms of it sampling), with a 1.6 s
+    first position;
+  - default-band sweep 0.53 to 0.6 s wall;
+  - 93.7 MHz the strongest FM station at 28 dB;
+  - the server at 46% of one core and 142 MB.
+
+  Running them touches the radio: hand the user the command unless they
+  say otherwise in that message. The driver prints a bare `O` per
+  overflow; the app test now counts them (added after that run).
+- **Driver overflow marks are counted, not printed.** The sdrplay
+  driver writes a bare `O` per buffer overflow at the SSI log level,
+  which `setLogLevel` does not filter; the user saw a line of 35 after
+  startup. `soapy_env.py` registers a log handler that counts them. The
+  scanner splits the count into sweeping (harmless) and listening (an
+  audio gap, also printed), and shows both on the page. The burst is
+  thought to be the 1.6 s first-position stall at stream start. That is
+  unconfirmed until a live run reports `ovf_listen`.
+- **`SoapyRadio` reads on its own thread** (since 2026-12-19). The
+  driver's buffer is fixed at 8 x 65536 samples, 65 ms at 8 MS/s, with no
+  stream argument to enlarge it (`build/SoapySDRPlay3-system/
+  SoapySDRPlay.hpp`). Reading only when the DSP was ready dropped samples
+  at almost every stop, plus every few seconds on some channels (the
+  user's run, after the rate fix). The binding releases the GIL in
+  `readStream`. A retune clears the queue and discards blocks read before
+  it; the queue is capped at 0.5 s. The scanner sorts drops into
+  listening and sweeping, and ignores drops after more than 1 s without
+  a read (radio off, or Hold with nothing playing). A fake device in
+  `test_scanner.py` checks it without the radio. Not yet run on the radio.
+- **Ctrl-C closes the pages' sockets in `on_shutdown`**; without that,
+  aiohttp printed a page of CancelledError/InvalidStateError tracebacks.
+- **Squelch is per group by choice.** The master squelch applies to
+  every group unless its "Override master squelch" box on the Bands tab
+  is checked. Overrides persist in `python-scanner/scanner_settings.json`
+  (gitignored, in memory for `--source sim`).
+- **Hold-mode changes apply at once**, including to a channel tuned by
+  hand or found with ◀ ▶; only the Hold button keeps a channel
+  regardless. The picker is a segmented button group, and volume,
+  master squelch and hang sit in the left panel's Settings.
+- **CB and CB sideband (added 2026-12-19).** CB is 40 AM channels as
+  an explicit list (the gaps are the old radio-control frequencies).
+  `cb_ssb` overlaps channels 36 to 40 in LSB, the US convention; checked,
+  it wins by the narrowest-band rule, and unchecked those channels stay
+  AM. LSB/USB in `demod.py` use a complex band-pass (passes -3000 to
+  -300 Hz for LSB, at least 61 dB rejection of the other side) and a slow
+  AGC. Detection measures the sideband itself (`DET_CENTER_HZ`), since
+  there is no carrier.
+- **Tuning step.** ↑ ↓ and the wheel step by the page's Tuning step.
+  Auto uses the narrowest gridded group's channel spacing, or a list
+  group's closest spacing (`step_hz` in `band_table`). A single selected
+  digit steps by its own place value instead. A hand-tuned frequency
+  inside the current 8 MHz takes no retune.
+- **Experimental voice/music gate (added 2026-12-19), behind
+  `--experimental-classify` only.** The user's requirement: without the
+  flag none of it is imported, shown or running; `test_classify.py`
+  checks that through `/proc/self/maps`. `classify.Experiment` is the
+  scanner's `tap` (hooks `start`, `audio`, `verdict`, `end`, plus its
+  own commands `want` and `record`), run on a worker thread. YAMNet via
+  `ai-edge-litert` 2.5.0 (pip, in `environment.yaml`); the model and
+  class map come from `python-scanner/fetch_yamnet.sh` into `python-scanner/models/`
+  (gitignored, `SHA256SUMS` written). THRESHOLD 0.3, SKIP_S 30,
+  FAILS_TO_RELEASE 3. Recordings and `index.csv` (with an empty `label`
+  column) go to `python-scanner/recordings/` (gitignored). Not yet run on radio
+  audio; whether a wideband model works on 3 kHz NFM is the open
+  question, and the labeled recordings are how to answer it.
+- **Listening costs 19 to 26 ms of CPU per 50 ms block** (worst case
+  33 ms, WFM highest); stage 1 of the channelizer (`upfirdn`, 81 taps,
+  /8) is 12 ms of that. A numpy polyphase version and `oaconvolve` were
+  both slower; splitting stage 1 into /4 and /2 saved under 1 ms.
+- **The page vocabulary is fixed by the user:**
+  - ▶ Play / ■ Stop is radio power: `power` command, and the server
+    starts with it off.
+  - "Hold" stops the scan and holds the playing frequency (the `pause`
+    command internally).
+  - ◀ ▶ "find next signal ... and hold".
+  - The left panel holds the VFO, the readout and the controls only.
+    Bands to scan, Heard, Skip list and Info are tabs on the right, with
+    Info last.
+  - The readout under the VFO has fixed one-line rows, because changing
+    heights made the panel hard to read.
+  - No "Reading the table" paragraphs in the app. The blog's editorial
+    style is for articles. Help lives in the Info tab, with the two
+    paragraphs the user specified, and in tooltips.
+- **`--source sim` keeps lockouts in memory.** A sim run once wrote
+  `python-scanner/scanner_lockouts.json`, the file the live scanner loads, and
+  put 146.52 MHz in it. That file also overrides `DEFAULT_LOCKOUTS`
+  entirely once it exists: delete it to pick up new defaults.
 - **Lead for the Python work, untested:** Fedora packages
   `python3-SoapySDR` 0.8.1, the same SoapySDR that SDR++ uses here and
   that sees the radio. Plain `python3` with it may open the RSPduo and
@@ -60,12 +171,25 @@ renamed later, at the user's decision.
 - **The quick start uses `--system-only`** (added 2026-12-19): API,
   SELinux and the C self-test compiled with Fedora's `gcc`, no conda.
   Checked with a fake `lsusb` hiding the radio: software rows pass.
-- **The conda Python path fails**: `SoapySDR.Device({'driver':'sdrplay'})`
-  raises "no match" on every attempt while `SoapySDRUtil --find` in the
-  same env lists four devices. Not timing (10 retries over 10 s). The
-  module loads and registers `sdrplay` in Python (`getLoaderResult`), so
-  the difference is in the find call. `diagnose_soapy_python.sh` is
-  written and not yet run; deferred with the Python work.
+- **Python must name the RSPduo mode to open it.**
+  `SoapySDR.Device("driver=sdrplay")` raises "no match" from conda
+  Python, though enumeration from Python returns all four modes and
+  `SoapySDRUtil --probe` opens the radio from C++.
+  `"driver=sdrplay,mode=ST"` (single tuner) opens it
+  (`diagnose_soapy_python.sh`, run 2026-12-19, section 6). Not timing;
+  10 retries over 10 s had all failed. Every program and the installer's
+  capture check now default to `mode=ST`. Dual-tuner work would need
+  `mode=DT` and is untried.
+- **Conda SoapySDR finds its driver through `$CONDA_PREFIX`**, not its
+  own prefix, and ignores `SOAPY_SDR_ROOT`. `~/.conda/envs/sdrplay_rspduo/bin/python`
+  run by path from `(base)` loads no sdrplay module and gives the same
+  "no match" error, even with `mode=ST`. `python-scanner/soapy_env.py` sets
+  `CONDA_PREFIX` to `sys.prefix`; both programs import it before
+  SoapySDR. `conda run` and `conda activate` need no help.
+- **The sdrplay driver logs the serial at INFO** on every open and tuner
+  swap (`SerNo: ...`). `soapy_env.py` sets the SoapySDR log level to
+  WARNING. Any new program must import it, or terminal captures pasted
+  into an article will carry the serial.
 - **`install_sdr_apps_fedora.sh` ran clean 2026-12-19**, twice (the second
   installed nothing and passed again): `sdrpp` 1.2.1-9, `SoapySDR-devel`,
   driver in `/usr/local/lib64/SoapySDR/modules0.8`, system

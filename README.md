@@ -84,7 +84,7 @@ report SKIP:
 | USB | `lsusb` sees `1df7:3020` |
 | C self-test | The API opens the radio and streams from one tuner, then both, without dropped samples, and reads the bias-T as off |
 | SoapySDR enumeration (conda) | SoapySDR in the env lists the RSPduo |
-| Python capture (conda) | One second of samples arrives at the right rate. Fails on this machine as of 2026-12-19 ("no match"); Python control of the radio is deferred |
+| Python capture (conda) | One second of samples arrives at the right rate. Opens with `driver=sdrplay,mode=ST`; the bare `driver=sdrplay` fails with "no match" |
 
 It ends with `all checks passed`. `./install_sdrplay_fedora.sh
 --system-only --test-only` reruns the tests alone, for example after a
@@ -224,9 +224,47 @@ Gqrx works through the same driver as a second SoapySDR receiver:
 ```
 
 The full run builds the conda env `sdrplay_rspduo` and its own copy of
-the driver, for reading the radio from Python. Opening the radio from
-Python in that env fails on this machine as of 2026-12-19
-(`SoapySDR::Device::make() no match`); that work is deferred.
+the driver, for the Python programs below. Python opens the
+radio only when the device string names the RSPduo mode:
+`driver=sdrplay,mode=ST` for a single tuner. Plain `driver=sdrplay`
+fails with `SoapySDR::Device::make() no match`. So does SoapySDR when
+`CONDA_PREFIX` names another env, because it looks for its driver
+there; `python-scanner/soapy_env.py` corrects that for the programs below.
+`diagnose_soapy_python.sh` checks enumeration and opening step by step.
+
+## Python: reading the radio directly
+
+Two programs in `python-scanner/` take raw IQ samples from the RSPduo through
+SoapySDR and do the signal processing themselves, with NumPy and
+`scipy.signal`. Close SDR++ first: only one program can hold the radio.
+
+| Program | What it does |
+|---|---|
+| `scanner_server.py` | Band scanner with a web page at http://127.0.0.1:8074/: check the groups to sweep, type a frequency to go to it, and scan up or down with transport buttons |
+| `fm_radio.py` | FM broadcast receiver in the terminal: type a frequency to retune |
+
+Scanner:
+
+```bash
+cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python scanner_server.py
+```
+
+Scanner on the simulator, no radio:
+
+```bash
+cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python scanner_server.py --source sim
+```
+
+FM radio:
+
+```bash
+cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python fm_radio.py 93.7
+```
+
+`python-scanner/README.md` covers both programs: the scanner page and
+its controls, the group list, how sweeping and listening work, saved
+state, the experimental voice and music detection, and the two test
+tiers (simulator, and `RSPDUO_LIVE=1` on the radio).
 
 ## Ready-made receivers: SDR++ and Gqrx
 
@@ -262,7 +300,8 @@ string `soapy=0,driver=sdrplay`.
 | `sdrpp_enable_soapy.sh` | Adds the SoapySDR source to SDR++'s config, which Fedora's default config leaves out |
 | `install_sdr_apps_fedora.sh` | Installs SoapySDR and SDR++ from Fedora and builds the SoapySDR driver for the system SoapySDR |
 | `sdrplay_selftest.c` | C test against the SDRplay API: version, device list, single-tuner then dual-tuner streaming, sample rates, dropped data, bias-T off |
-| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, numpy, scipy |
+| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, numpy, scipy, aiohttp |
+| `python-scanner/` | FM radio and band scanner reading the radio directly, with tests; its own `README.md` |
 | `docs/` | My own notes: [fedora-usb.md](docs/fedora-usb.md) |
 | `refs/` | SDRplay's documents and Linux API installer (gitignored; table below) |
 | `build/` | Created by the install script: SoapySDRPlay3 source and the compiled self-test |

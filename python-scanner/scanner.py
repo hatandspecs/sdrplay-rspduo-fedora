@@ -1,0 +1,835 @@
+"""Band scanner core: sweep, lock, hold, release.
+
+Sweep. The RSPduo shows at most 8 MHz at once, so the checked bands are
+cut into tuner positions ("windows") 7 MHz apart. At each window the
+scanner takes about 8 ms of samples at 8 MS/s, estimates the spectrum with
+scipy.signal.welch (8 Hann-windowed segments of 8192 points, 977 Hz per
+bin), and compares the power at every channel in the
+window with the window's noise floor (the median bin). A channel more
+than the squelch setting above the floor is a hit; the strongest hit that
+is not locked out wins.
+
+The radio's own DC offset makes a hump at the tuned center, so each
+window ignores 150 kHz either side of its center. Alternate sweeps shift
+every window by 400 kHz, so a channel hidden by the center on one sweep
+is seen on the next.
+
+Lock. On a hit the radio drops to 250 kHz, tuned 62.5 kHz below the
+channel (again to keep the channel off the center), and demodulates NFM
+or AM to 25 kHz audio. Audio plays while the channel stays within 3 dB of
+the squelch setting, and the sweep resumes once it has been quiet for the
+hang time.
+
+Time is counted in samples read, not wall-clock time, so the simulator
+runs the same logic faster than real time in tests.
+"""
+
+import collections
+import json
+import os
+import queue
+import threading
+import time
+
+import numpy as np
+from scipy import signal
+
+from bands import BANDS, BY_ID, DEFAULT_LOCKOUTS, TUNER2, channel_map
+from demod import AUDIO_RATE, ChannelDemod, Channelizer
+
+SWEEP_FS = 8_000_000
+SWEEP_BW = 8_000_000
+USABLE_HZ = 3_500_000          # each side of the window center
+DC_MASK_HZ = 150_000           # each side of the window center
+SHIFT_HZ = 400_000             # window shift on alternate sweeps
+SETTLE_S = 0.02                # samples discarded after a retune
+NFFT = 8192
+FRAMES = 8
+LOCK_FS = 250_000
+LOCK_BW = 200_000
+LOCK_OFFSET_HZ = 62_500
+# Per mode: (channel sample rate, channel offset) after the Channelizer.
+# The radio stays at SWEEP_FS while locked; the channel is cut out of the
+# 8 MHz in software. Switching the RSPduo's sample rate on every stop
+# overloaded the SDRplay API service (ServiceNotResponding, 2026-12-19).
+# A 200 kHz broadcast FM station does not fit at 250 kS/s, so WFM uses
+# 1 MS/s with the station 150 kHz up, as fm_radio.py does.
+LOCK = {"NFM": (LOCK_FS, LOCK_OFFSET_HZ),
+        "AM": (LOCK_FS, LOCK_OFFSET_HZ),
+        "WFM": (1_000_000, 150_000),
+        "LSB": (LOCK_FS, LOCK_OFFSET_HZ),
+        "USB": (LOCK_FS, LOCK_OFFSET_HZ)}
+LOCK_READ = SWEEP_FS // 20          # 50 ms; a multiple of every decimation
+MANUAL_SHIFT_HZ = 1_000_000         # a typed frequency sits this far above the tuner
+DET_HALF_HZ = {"NFM": 4_000, "AM": 3_000, "WFM": 75_000, "LSB": 1_350, "USB": 1_350}
+# Where each mode's energy sits, from the channel frequency: a sideband
+# signal has no carrier, only its audio 300 Hz to 3 kHz to one side.
+DET_CENTER_HZ = {"LSB": -1_650, "USB": 1_650}
+LOCKOUT_TOL_HZ = 3_000
+PEAK_HZ = 10_000               # a hit must be the strongest channel this close
+SKIP_S = 60.0
+# Steady-carrier rule. A bare carrier demodulates to receiver noise only,
+# whose level tracks the SNR: about NOISE_K * 10**(-snr/20) after the voice
+# filter (measured on synthetic carriers, demod.py). Speech beats that by
+# far at a strong SNR. A channel open DEAD_S seconds with no 50 ms block
+# above DEAD_MARGIN times the carrier noise is released and skipped.
+# Below DEAD_MIN_SNR the two overlap, so the rule stays out of it.
+DEAD_S = 10.0
+DEAD_MARGIN = 2.5
+DEAD_MIN_SNR = 18.0
+NOISE_K = {"AM": 0.63, "NFM": 0.25}
+# What to do on finding a signal. "s" means the page's seconds setting.
+HOLD_MODES = {
+    "timed": "Play s seconds",
+    "park": "Hold until Skip",
+    "until_quiet": "Until the signal stops",
+    "until_quiet_or_timed": "Until it stops or s seconds",
+}
+FREQ_RANGE_MHZ = (0.5, 1300.0)      # what the page may tune or add to the skip list
+
+
+def band_for(f):
+    """The narrowest band containing f (Hz), checked or not, for direct tuning.
+    Outside every band: listen in narrow FM on tuner 2."""
+    inside = [b for b in BANDS if b["lo"] * 1e6 - 1 <= f <= b["hi"] * 1e6 + 1]
+    if inside:
+        return min(inside, key=lambda b: b["hi"] - b["lo"])
+    return dict(id=None, group="Outside the band list", mode="NFM", antenna=TUNER2,
+                lo=f / 1e6, hi=f / 1e6)
+
+
+def plan_windows(chan, parity):
+    """Group channels {f: band} into tuner windows for one sweep.
+
+    Returns [(center_hz, antenna, [f, ...])]. Channels within DC_MASK_HZ of
+    a center are left out of that sweep; the other parity covers them.
+    """
+    by_ant = {}
+    for f, b in chan.items():
+        by_ant.setdefault(b["antenna"], []).append(f)
+    out = []
+    shift = SHIFT_HZ * parity
+    for ant, freqs in sorted(by_ant.items()):
+        freqs = np.array(sorted(freqs))
+        # Split into spans separated by more than one window, so empty
+        # stretches between bands are not swept.
+        cuts = np.where(np.diff(freqs) > 2 * USABLE_HZ)[0] + 1
+        for span in np.split(freqs, cuts):
+            if span[-1] - span[0] <= 2 * (USABLE_HZ - SHIFT_HZ):
+                # Fits in one window: center on it. This keeps the tuner in
+                # the band's own preselector filter; AM broadcast would
+                # otherwise be tuned at 4 MHz, inside the 2-12 MHz filter.
+                c = int((span[0] + span[-1]) / 2) - SHIFT_HZ // 2 + shift
+                d = np.abs(span - c)
+                out.append((c, ant, [int(f) for f in span[d > DC_MASK_HZ]]))
+                continue
+            c = span[0] - shift + USABLE_HZ
+            while c - USABLE_HZ <= span[-1]:
+                d = np.abs(span - c)
+                sel = span[(d <= USABLE_HZ) & (d > DC_MASK_HZ)]
+                if len(sel):
+                    out.append((int(c), ant, [int(f) for f in sel]))
+                c += 2 * USABLE_HZ
+    out.sort(key=lambda w: w[0])                    # frequency order, both tuners
+    return out
+
+
+class SoapyRadio:
+    """The RSPduo (or any SoapySDR receiver) behind a small interface."""
+
+    def __init__(self, args="driver=sdrplay,mode=ST", rfgr=4):
+        import soapy_env  # noqa: F401  (before SoapySDR)
+        import SoapySDR
+        from SoapySDR import SOAPY_SDR_CF32, SOAPY_SDR_RX
+        self.S, self.RX = SoapySDR, SOAPY_SDR_RX
+        self.dev = SoapySDR.Device(args)
+        keys = [s.key for s in self.dev.getSettingInfo()]
+        # The bias-T puts DC on tuner 2's port; nothing here needs it.
+        if "biasT_ctrl" in keys:
+            self.dev.writeSetting("biasT_ctrl", "false")
+        # The MW/FM broadcast notch and the DAB notch would silence the two
+        # broadcast bands; the scanner wants every band it offers.
+        for k in ("rfnotch_ctrl", "dabnotch_ctrl"):
+            if k in keys:
+                self.dev.writeSetting(k, "false")
+        self.dev.setGainMode(self.RX, 0, True)
+        if "RFGR" in self.dev.listGains(self.RX, 0):
+            self.dev.setGain(self.RX, 0, "RFGR", rfgr)
+        if self.dev.hasDCOffsetMode(self.RX, 0):
+            self.dev.setDCOffsetMode(self.RX, 0, True)
+        self.fs = None
+        self.antenna = None
+        self.freq = None
+        self.stream = self.dev.setupStream(self.RX, SOAPY_SDR_CF32)
+        self.active = False
+        self.name = self.dev.getHardwareKey()
+        # A reader thread drains the stream all the time. The driver holds
+        # only 8 x 65536 samples (65 ms at 8 MS/s) and drops the rest, so
+        # reading only when the DSP is ready dropped samples at nearly every
+        # stop on the first live runs. The binding releases the GIL while it
+        # waits in readStream, so the thread runs alongside the DSP.
+        self.cv = threading.Condition()
+        self.q = collections.deque()
+        self.qn = 0
+        self.gen = 0                              # bumped on every retune
+        self.err = None
+        self.sw_drops = 0
+        self.last_read = 0.0
+        self._run = False
+        self._thr = None
+
+    def _start(self):
+        if self.active:
+            return
+        self.dev.activateStream(self.stream)
+        self.active = True
+        self.err = None
+        self._run = True
+        self._thr = threading.Thread(target=self._reader, daemon=True, name="rspduo-reader")
+        self._thr.start()
+
+    def _pause(self):
+        if self.active:
+            self._run = False
+            if self._thr:
+                self._thr.join(timeout=2)
+            self.dev.deactivateStream(self.stream)
+            self.active = False
+            with self.cv:
+                self.q.clear()
+                self.qn = 0
+
+    def _reader(self):
+        buf = np.empty(1 << 16, np.complex64)
+        timeouts = 0
+        while self._run:
+            gen = self.gen
+            sr = self.dev.readStream(self.stream, [buf], len(buf), timeoutUs=200_000)
+            if sr.ret > 0:
+                timeouts = 0
+                with self.cv:
+                    if gen == self.gen:           # not from before a retune
+                        self.q.append(buf[:sr.ret].copy())
+                        self.qn += sr.ret
+                        cap = int((self.fs or 8e6) * 0.5)
+                        while self.qn > cap:      # nobody read for half a second
+                            self.qn -= len(self.q.popleft())
+                            self.sw_drops += 1    # the scanner decides if it mattered
+                    self.cv.notify()
+            elif sr.ret == -4:                    # driver overflow; soapy_env counts it
+                continue
+            else:                                 # -1 is a timeout
+                timeouts += 1
+                if timeouts >= 10:                # 2 s with no samples
+                    with self.cv:
+                        self.err = f"readStream returned {sr.ret} for 2 s"
+                        self.cv.notify()
+                    timeouts = 0
+
+    def configure(self, fs, bw, antenna):
+        if fs == self.fs and antenna == self.antenna:
+            return
+        self._pause()
+        if antenna != self.antenna:
+            self.dev.setAntenna(self.RX, 0, antenna)
+            self.antenna = antenna
+        if fs != self.fs:
+            self.dev.setSampleRate(self.RX, 0, fs)
+            try:
+                self.dev.setBandwidth(self.RX, 0, bw)
+            except Exception:
+                pass
+            self.fs = fs
+
+    def tune(self, hz):
+        if hz != self.freq:                       # each change is an API update
+            self.dev.setFrequency(self.RX, 0, hz)
+            self.freq = hz
+            with self.cv:                         # what is queued is the old frequency
+                self.gen += 1
+                self.q.clear()
+                self.qn = 0
+
+    def read(self, n):
+        self._start()
+        out = np.empty(n, np.complex64)
+        got = 0
+        deadline = time.monotonic() + 3.0
+        with self.cv:
+            while got < n:
+                if self.err:
+                    e, self.err = self.err, None
+                    raise RuntimeError(e + "; is the SDRplay API service running?")
+                if not self.q:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("no samples for 3 s; is the SDRplay API service running?")
+                    self.cv.wait(0.25)
+                    continue
+                deadline = time.monotonic() + 3.0     # samples are flowing
+                blk = self.q[0]
+                k = min(len(blk), n - got)
+                out[got:got + k] = blk[:k]
+                got += k
+                if k == len(blk):
+                    self.q.popleft()
+                else:
+                    self.q[0] = blk[k:]
+                self.qn -= k
+            self.last_read = time.monotonic()
+        return out
+
+    def stop_stream(self):
+        """Radio off (the page's Stop). The next read starts it again."""
+        self._pause()
+
+    def overflows(self):
+        """Samples dropped: by the driver, or by the queue while listening."""
+        import soapy_env
+        return soapy_env.overflows() + self.sw_drops
+
+    def recover(self):
+        """Restart the stream after an error; settings stay as they were."""
+        try:
+            self._pause()
+        except Exception:
+            self.active = False
+        time.sleep(0.5)
+        self._start()
+
+    def skip(self, n):
+        self.read(n)
+
+    def close(self):
+        self._pause()
+        self.dev.closeStream(self.stream)
+        self.dev = None                           # unmakes the device: radio released
+        import gc
+        gc.collect()
+
+
+class SimRadio:
+    """Simulated receiver: noise plus transmitters that key on and off.
+
+    Each transmitter is (freq_hz, mode, on_s, off_s, start_s, level): it
+    transmits for on_s, is silent for off_s, and repeats, starting at
+    start_s. off_s = 0 means always on. Modulation is a 600 Hz tone.
+    """
+
+    DEFAULT_TX = [
+        (146_940_000, "NFM", 3.0, 9.0, 1.0, 0.05),     # 2 m repeater
+        (462_562_500, "NFM", 2.0, 11.0, 4.0, 0.03),    # FRS channel 1
+        (121_900_000, "AM", 2.5, 10.0, 6.0, 0.04),     # ground control
+        (154_570_000, "NFM", 2.0, 14.0, 8.0, 0.02),    # MURS
+        (160_785_000, "NFM", 3.0, 20.0, 2.0, 0.03),    # railroad
+        (443_000_000, "NFM", 3.0, 15.0, 10.0, 0.04),   # 70 cm repeater
+        (127_000_000, "AM", 1.0, 0.0, 0.0, 0.02),      # ATIS, never stops
+        (144_000_000, "CW", 1.0, 0.0, 0.0, 0.01),      # the clock spur
+    ]
+
+    def __init__(self, tx=None, noise=1e-3, realtime=False, seed=1):
+        self.tx = list(self.DEFAULT_TX if tx is None else tx)
+        self.noise = noise
+        self.realtime = realtime
+        self.rng = np.random.default_rng(seed)
+        self.t = 0.0
+        self.fs = SWEEP_FS
+        self.fc = 146e6
+        self.name = "simulator"
+
+    def configure(self, fs, bw, antenna):
+        self.fs = fs
+
+    def tune(self, hz):
+        self.fc = hz
+
+    def _advance(self, n):
+        if self.realtime:
+            time.sleep(n / self.fs)
+        self.t += n / self.fs
+
+    def skip(self, n):
+        self._advance(n)
+
+    def read(self, n):
+        t = self.t + np.arange(n) / self.fs
+        x = self.noise * (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n))
+        for f, mode, on, off, start, level in self.tx:
+            df = f - self.fc
+            if abs(df) > 0.45 * self.fs:
+                continue
+            if off:
+                keyed = ((t - start) % (on + off) < on) & (t >= start)
+            else:
+                keyed = t >= start
+            if not keyed.any():
+                continue
+            carrier = np.exp(2j * np.pi * df * t)
+            if mode == "NFM":
+                carrier = np.exp(2j * np.pi * df * t
+                                 + 1j * (3000 / 600) * np.sin(2 * np.pi * 600 * t))
+            elif mode == "AM":
+                carrier = carrier * (1 + 0.6 * np.sin(2 * np.pi * 600 * t))
+            elif mode == "LSB":                      # a 1 kHz tone on lower sideband
+                carrier = np.exp(2j * np.pi * (df - 1000) * t)
+            elif mode == "WFM":                      # 1 kHz tone at 50 kHz deviation
+                carrier = np.exp(2j * np.pi * df * t
+                                 + 1j * (50_000 / 1000) * np.sin(2 * np.pi * 1000 * t))
+            x = x + level * keyed * carrier
+        self._advance(n)
+        return x.astype(np.complex64)
+
+    def close(self):
+        pass
+
+
+def channel_snr_db(psd, freqs, chans, half_hz):
+    """Mean power at each channel against the median bin, in dB."""
+    floor = float(np.median(psd)) + 1e-30
+    cs = np.concatenate(([0.0], np.cumsum(psd)))
+    lo = np.searchsorted(freqs, np.asarray(chans) - half_hz)
+    hi = np.searchsorted(freqs, np.asarray(chans) + half_hz)
+    hi = np.maximum(hi, lo + 1)
+    mean = (cs[hi] - cs[lo]) / (hi - lo)
+    return 10 * np.log10((mean + 1e-30) / (floor + 1e-30)), floor
+
+
+def block_psd(x, fs, nfft):
+    """Welch power spectral density: Hann-windowed segments of nfft points,
+    no overlap, averaged. Returns (offset from the tuned center in Hz, PSD),
+    both ordered from the lowest frequency up."""
+    f, p = signal.welch(x, fs=fs, window="hann", nperseg=nfft, noverlap=0,
+                        detrend=False, return_onesided=False, scaling="density")
+    return np.fft.fftshift(f), np.fft.fftshift(p)
+
+
+class Scanner:
+    def __init__(self, radio, on_status=None, on_audio=None, on_log=None,
+                 enabled=None, lockout_path=None, powered=True, settings_path=None,
+                 tap=None):
+        self.radio = radio
+        self.on_status = on_status or (lambda m: None)
+        self.on_audio = on_audio or (lambda a: None)
+        self.on_log = on_log or (lambda m: None)
+        self.enabled = set(enabled if enabled is not None else
+                           [b for b, v in BY_ID.items() if v["default"]])
+        self.tap = tap                      # experimental classifier/recorder, or None
+        self.holds = 0
+        self.squelch_db = 10.0              # default; bands may set their own
+        self.settings_path = settings_path
+        self.band_sq = self._load_settings().get("band_squelch", {})
+        self.hang_s = 2.0
+        self.hold = "until_quiet"
+        self.hold_s = 10.0
+        self.paused = False                 # "Hold": no scanning; a lock stays put
+        self.powered = powered              # Play / Stop: the radio streams or not
+        self.lockout_path = lockout_path
+        self.lockouts = self._load_lockouts()
+        self.skips = {}                     # f -> clock time the skip ends
+        self.cmds = queue.Queue()
+        self.clock = 0.0                    # seconds of samples read
+        self.parity = 0
+        self.windows = []
+        self.win_i = 0
+        self.sweep_acc = 0.0                # sweep time, excluding time locked
+        self.last_sweep_s = None
+        self.sweeps = 0                     # completed sweeps, for timing them
+        self.ovf_sweep = 0                  # driver overflows (samples dropped)
+        self.ovf_listen = 0
+        self.chan = {}
+        self._replan()
+        self.locked = None                  # dict while locked
+        self.center = None                  # where the tuner is
+        self.last_window = None
+        self.direction = 1                  # +1 scans up, -1 down
+        self.seek = False                   # True: stop at the next signal and stay
+        self.pos = None                     # cursor in Hz; None = start of the list
+
+    # -- lockouts ---------------------------------------------------------
+    def _load_lockouts(self):
+        if self.lockout_path and os.path.exists(self.lockout_path):
+            with open(self.lockout_path) as fh:
+                return json.load(fh)
+        return [dict(d) for d in DEFAULT_LOCKOUTS]
+
+    def _load_settings(self):
+        if self.settings_path and os.path.exists(self.settings_path):
+            with open(self.settings_path) as fh:
+                return json.load(fh)
+        return {}
+
+    def _save_settings(self):
+        if self.settings_path:
+            with open(self.settings_path, "w") as fh:
+                json.dump(dict(band_squelch=self.band_sq), fh, indent=1)
+
+    def squelch_for(self, band):
+        """The band's own squelch if it has one, else the default."""
+        return self.band_sq.get(band.get("id"), self.squelch_db)
+
+    def _save_lockouts(self):
+        if self.lockout_path:
+            with open(self.lockout_path, "w") as fh:
+                json.dump(self.lockouts, fh, indent=1)
+
+    def is_locked_out(self, f, skips=True):
+        if any(abs(f - lo["mhz"] * 1e6) <= LOCKOUT_TOL_HZ for lo in self.lockouts):
+            return True
+        if not skips:
+            return False
+        return any(abs(f - s) <= LOCKOUT_TOL_HZ and self.clock < end
+                   for s, end in self.skips.items())
+
+    # -- commands from the web page, applied in the radio thread ------------
+    def command(self, name, **kw):
+        self.cmds.put((name, kw))
+
+    def _apply(self, name, kw):
+        if name == "bands":
+            self.enabled = set(i for i in kw["ids"] if i in BY_ID)
+            self._replan()
+        elif name == "squelch":
+            self.squelch_db = float(kw["db"])
+        elif name == "band_squelch":
+            bid = kw.get("id")
+            if bid in BY_ID:
+                if kw.get("db") is None:
+                    self.band_sq.pop(bid, None)          # back to the default
+                else:
+                    self.band_sq[bid] = min(60.0, max(0.0, float(kw["db"])))
+                self._save_settings()
+        elif name == "hang":
+            self.hang_s = float(kw["s"])
+        elif name == "hold":
+            if kw.get("mode") in HOLD_MODES:
+                self.hold = kw["mode"]
+            if "s" in kw:
+                self.hold_s = min(600.0, max(1.0, float(kw["s"])))
+            # Takes effect at once: the signal playing now follows the new
+            # rule, even one tuned by hand or found with < or >. Only the
+            # Hold button keeps a channel regardless.
+            self.seek = False
+            if self.locked:
+                self.locked["park"] = False
+        elif self.tap and name in self.tap.COMMANDS:
+            self.tap.command(name, kw)
+        elif name == "power":
+            self.powered = bool(kw["on"])
+            if not self.powered and hasattr(self.radio, "stop_stream"):
+                self.radio.stop_stream()
+        elif name == "pause":                   # the page's Hold button
+            self.paused = bool(kw["on"])
+            if not self.paused and self.locked and not self.locked["manual"]:
+                self._release("scan")           # un-hold: carry on scanning
+        elif name == "skip" and self.locked:
+            self.skips[self.locked["f"]] = self.clock + SKIP_S
+            self._release("skipped")
+        elif name == "scan":
+            # < and > find the next signal and stay; << and >> keep scanning.
+            self.direction = 1 if int(kw.get("dir", 1)) >= 0 else -1
+            self.seek = not kw.get("cont", True)
+            self.paused = False
+            if self.locked:
+                self._release("scan")
+        elif name == "tune":
+            f = round(float(kw["mhz"]) * 1e6)
+            lo, hi = FREQ_RANGE_MHZ
+            if lo * 1e6 <= f <= hi * 1e6:
+                if self.locked:
+                    self._release("tuned away")
+                self._lock(f, 0.0, band=band_for(f), manual=True)
+        elif name == "lockout" and self.locked:
+            b = self.locked["band"]
+            self.lockouts.append(dict(mhz=self.locked["f"] / 1e6,
+                                      why=f"Locked out from the page ({b['group']})"))
+            self._save_lockouts()
+            self._release("locked out")
+        elif name == "lockout_add":
+            mhz = round(float(kw["mhz"]), 4)
+            lo, hi = FREQ_RANGE_MHZ
+            if lo <= mhz <= hi and not self.is_locked_out(mhz * 1e6, skips=False):
+                self.lockouts.append(dict(mhz=mhz, why="Added by hand on the page"))
+                self.lockouts.sort(key=lambda d: d["mhz"])
+                self._save_lockouts()
+                if self.locked and self.is_locked_out(self.locked["f"], skips=False):
+                    self._release("locked out")
+        elif name == "unlockout":
+            self.lockouts = [lo for lo in self.lockouts
+                             if abs(lo["mhz"] - float(kw["mhz"])) > 1e-6]
+            self._save_lockouts()
+        self.status()
+
+    def _replan(self):
+        self.chan = channel_map(self.enabled)
+        self.windows = plan_windows(self.chan, self.parity)
+        self.win_i = 0
+        if hasattr(self, "pos"):                    # not during __init__
+            self._seat()
+
+    # -- status -----------------------------------------------------------
+    def state(self):
+        st = dict(type="state", enabled=sorted(self.enabled), squelch=self.squelch_db,
+                    band_squelch=self.band_sq,
+                    hang=self.hang_s, hold=self.hold, hold_s=self.hold_s,
+                    hold_modes=HOLD_MODES, paused=self.paused, powered=self.powered,
+                    direction=self.direction, seek=self.seek, lockouts=self.lockouts,
+                    windows=len(self.windows), radio=self.radio.name)
+        if self.tap:                            # only with --experimental-classify
+            st["experimental"] = self.tap.state()
+        return st
+
+    def status(self):
+        m = dict(type="status", paused=self.paused, powered=self.powered, sweep_s=self.last_sweep_s, sweeps=self.sweeps,
+                 ovf_sweep=self.ovf_sweep, ovf_listen=self.ovf_listen,
+                 windows=len(self.windows), squelch=self.squelch_db, hang=self.hang_s,
+                 band_squelch=self.band_sq,
+                 hold=self.hold, hold_s=self.hold_s,
+                 direction=self.direction, seek=self.seek,
+                 lockouts=self.lockouts, enabled=sorted(self.enabled))
+        if self.locked:
+            L = self.locked
+            m.update(mode="locked", f=L["f"], group=L["band"]["group"],
+                     band=L["band"]["id"], demod=L["band"]["mode"], snr=L["snr"],
+                     open=L["open"], held=round(self.clock - L["start"], 1),
+                     manual=L["manual"], parked=L["park"])
+        else:
+            m.update(mode="scanning", window=self.last_window, pos=self.pos)
+        if self.tap:
+            m["experimental"] = self.tap.status(self.locked)
+        self.on_status(m)
+
+    # -- the loop -----------------------------------------------------------
+    def step(self):
+        """One window of sweep, or one 50 ms block while locked."""
+        while not self.cmds.empty():
+            self._apply(*self.cmds.get())
+        if not self.powered:
+            time.sleep(0.05)
+            now = time.monotonic()
+            if now - getattr(self, "_idle_status", 0) > 1.0:   # keep the page current
+                self._idle_status = now
+                self.status()
+        elif self.locked:
+            self._locked_step()
+        elif self.paused or not self.windows:
+            time.sleep(0.05)
+        else:
+            self._sweep_step()
+
+    def _read(self, n):
+        x = self.radio.read(n)
+        self.clock += n / self.radio.fs
+        # Drops since the last read, whenever they happened. A pause of more
+        # than a second between reads is the radio off or held with nothing
+        # playing; drops then are not gaps in anything.
+        total = self.radio.overflows() if hasattr(self.radio, "overflows") else 0
+        now = time.monotonic()
+        dropped = total - getattr(self, "_ovf_seen", total)
+        if now - getattr(self, "_read_at", now) > 1.0:
+            dropped = 0
+        self._ovf_seen, self._read_at = total, now
+        if dropped:
+            # While sweeping a drop only costs a stale look at one position;
+            # while listening it is a gap in the audio, so say so.
+            if self.locked:
+                self.ovf_listen += dropped
+                print(f"radio: {dropped} overflow(s) while listening on "
+                      f"{self.locked['f'] / 1e6:.4f} MHz (audio gap)", flush=True)
+            else:
+                self.ovf_sweep += dropped
+        return x
+
+    def _skip(self, n):
+        self.radio.skip(n)
+        self.clock += n / self.radio.fs
+
+    def _sweep_step(self):
+        t0 = self.clock
+        c, ant, chans = self.windows[self.win_i]
+        self.center = c
+        self.radio.configure(SWEEP_FS, SWEEP_BW, ant)
+        self.radio.tune(c)
+        self._skip(int(SETTLE_S * SWEEP_FS))
+        x = self._read(NFFT * FRAMES)
+        off, psd = block_psd(x, SWEEP_FS, NFFT)
+        freqs = c + off
+        fs_, ss_ = [], []
+        for mode in DET_HALF_HZ:
+            group = [f for f in chans if self.chan[f]["mode"] == mode]
+            if group:
+                at = [f + DET_CENTER_HZ.get(mode, 0) for f in group]
+                snr, _ = channel_snr_db(psd, freqs, at, DET_HALF_HZ[mode])
+                fs_ += group
+                ss_ += list(snr)
+        order = np.argsort(fs_)
+        fa, sa = np.array(fs_)[order], np.array(ss_)[order]
+        sq = np.array([self.squelch_for(self.chan[int(f)]) for f in fa])
+        d = self.direction
+        best = None
+        for i in np.where(sa >= sq)[0]:
+            f, s = int(fa[i]), float(sa[i])
+            # A strong signal spills into the channels beside it. Count a hit
+            # only where it peaks, so a locked-out carrier does not light up
+            # its neighbors.
+            near = np.abs(fa - f) <= PEAK_HZ
+            if s < sa[near].max() or self.is_locked_out(f):
+                continue
+            if self.pos is not None and (f - self.pos) * d <= 0:
+                continue                            # behind the cursor
+            # The next signal in the scan direction, not the strongest.
+            if best is None or (f - best[0]) * d < 0:
+                best = (f, s)
+        self.last_window = c
+        self.sweep_acc += self.clock - t0
+        if not best:
+            # Nothing ahead in this window: move the cursor past it.
+            self.pos = max(chans) if d > 0 else min(chans)
+            self.win_i += d
+            if not 0 <= self.win_i < len(self.windows):
+                self.last_sweep_s = round(self.sweep_acc, 2)
+                self.sweeps += 1
+                self.sweep_acc = 0.0
+                self.parity ^= 1
+                self.windows = plan_windows(self.chan, self.parity)
+                self.pos = None
+                self._seat()
+        if best:
+            self._lock(*best)
+        self.status()
+
+    def _lock(self, f, snr, band=None, manual=False):
+        band = band or self.chan[f]
+        self.pos = f
+        fs, off = LOCK[band["mode"]]
+        if manual:
+            # A typed or stepped frequency. If it is already inside the
+            # 8 MHz the radio covers, and clear of the DC spike, take it from
+            # there: stepping through channels then costs no API update.
+            same_ant = getattr(self.radio, "antenna", band["antenna"]) == band["antenna"]
+            if (self.center is None or not same_ant
+                    or not DC_MASK_HZ < abs(f - self.center) <= USABLE_HZ):
+                self.center = f - MANUAL_SHIFT_HZ
+                self.radio.configure(SWEEP_FS, SWEEP_BW, band["antenna"])
+                self.radio.tune(self.center)
+                self._skip(int(SETTLE_S * SWEEP_FS))
+        # Otherwise the channel is already in the 8 MHz just swept; the radio
+        # is left exactly as it is.
+        self.locked = dict(f=f, band=band, snr=snr, peak=snr, open=True, fs=fs, off=off,
+                           chan=Channelizer(SWEEP_FS, fs, f - self.center, off),
+                           hold=self.holds + 1,
+                           start=self.clock, last_open=self.clock, last_audio=self.clock,
+                           wall=time.strftime("%H:%M:%S"), manual=manual,
+                           park=manual or self.seek,
+                           demod=ChannelDemod(fs, off, band["mode"]))
+        self.blocks = 0
+        self.holds += 1
+        if self.tap:
+            self.tap.start(self.locked)
+
+    def _locked_step(self):
+        L = self.locked
+        x = L["chan"].process(self._read(LOCK_READ))       # 50 ms, at L["fs"]
+        freqs, psd = block_psd(x, L["fs"], 1024 * (L["fs"] // LOCK_FS))
+        md = L["band"]["mode"]
+        snr, _ = channel_snr_db(psd, freqs, [L["off"] + DET_CENTER_HZ.get(md, 0)], DET_HALF_HZ[md])
+        L["snr"] = float(snr[0])
+        L["open"] = L["snr"] >= self.squelch_for(L["band"]) - 3
+        audio = L["demod"].process(x)
+        if L["open"]:
+            L["last_open"] = self.clock
+            k = NOISE_K.get(L["band"]["mode"])            # none measured for WFM
+            if (k is None or L["snr"] < DEAD_MIN_SNR
+                    or np.sqrt(np.mean(audio ** 2)) > DEAD_MARGIN * k * 10 ** (-L["snr"] / 20)):
+                L["last_audio"] = self.clock
+            L["peak"] = max(L["peak"], L["snr"])
+            self.on_audio(audio)
+            if self.tap:
+                self.tap.audio(L, audio)
+        else:
+            self.on_audio(np.zeros_like(audio))
+        self.blocks += 1
+        if self.blocks % 4 == 0:
+            self.status()
+        if self.tap and not self.paused:
+            v = self.tap.verdict(L)
+            if v is not None and not v[0]:
+                self.skips[L["f"]] = self.clock + getattr(self.tap, "SKIP_S", SKIP_S)
+                self._release(v[1])
+                return
+        held = self.clock - L["start"]
+        hold = "park" if (L["park"] or self.paused) else self.hold
+        if hold == "park":
+            pass
+        elif hold in ("timed", "until_quiet_or_timed") and held >= self.hold_s:
+            # Let every other channel have a look before this one again.
+            self.skips[L["f"]] = self.clock + max(self.hold_s, 2 * (self.last_sweep_s or 0.5))
+            self._release("time up")
+        elif hold in ("until_quiet", "until_quiet_or_timed"):
+            if self.clock - L["last_open"] > self.hang_s:
+                self._release("quiet")
+            elif self.clock - L["last_audio"] > DEAD_S:
+                self.skips[L["f"]] = self.clock + SKIP_S
+                self._release("steady carrier, no audio")
+
+    def _release(self, why):
+        L = self.locked
+        log = dict(type="log", time=L["wall"], f=L["f"], group=L["band"]["group"],
+                   demod=L["band"]["mode"],
+                   seconds=round(L["last_open"] - L["start"], 1),
+                   peak=round(L["peak"], 1), why=why)
+        if self.tap:
+            self.tap.end(L, log)
+        self.on_log(log)
+        self.locked = None
+        self.pos = L["f"]
+        self._seat()
+
+    def _seat(self):
+        """Point win_i at the first window, in the scan direction, holding a
+        channel beyond the cursor; wrap to the far end if there is none."""
+        if not self.windows:
+            return
+        d = self.direction
+        order = range(len(self.windows)) if d > 0 else range(len(self.windows) - 1, -1, -1)
+        if self.pos is not None:
+            for i in order:
+                if any((f - self.pos) * d > 0 for f in self.windows[i][2]):
+                    self.win_i = i
+                    return
+        self.pos = None
+        self.win_i = order[0]
+
+    def run(self, stop):
+        errors = 0
+        while not stop.is_set():
+            try:
+                self.step()
+                errors = 0
+            except Exception as e:                # keep the page alive; say what broke
+                errors += 1
+                print(f"radio error ({errors}): {e}", flush=True)
+                self.on_status(dict(type="error", text=f"Radio error: {e}. Retrying."))
+                self.locked = None
+                time.sleep(min(10, 2 * errors))
+                try:
+                    if hasattr(self.radio, "recover"):
+                        self.radio.recover()
+                except Exception as e2:
+                    print(f"recover failed: {e2}", flush=True)
+        self.radio.close()
+
+
+def lock_events(scanner, seconds):
+    """Run a scanner on a non-realtime source for `seconds` of radio time and
+    return the log entries; used by the tests."""
+    logs = []
+    scanner.on_log = logs.append
+    while scanner.clock < seconds:
+        scanner.step()
+    return logs
+
+
+if __name__ == "__main__":                    # quick look at the simulator
+    s = Scanner(SimRadio(), on_log=print)
+    print(len(s.windows), "windows per sweep")
+    lock_events(s, 60)
+    print("sweep takes", s.last_sweep_s, "s of radio time (plus retune latency on a real radio)")

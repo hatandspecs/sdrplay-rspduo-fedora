@@ -221,21 +221,14 @@ import numpy as np
 import SoapySDR
 from SoapySDR import SOAPY_SDR_RX, SOAPY_SDR_CF32
 
-# Right after another program releases the radio, the API service can
-# report no devices for a moment, and Device() then fails with "no match"
-# (seen 2026-12-19, straight after the enumeration test). Retry, and say
-# how many attempts it took.
-dev = None
-for attempt in range(1, 11):
-    try:
-        dev = SoapySDR.Device({"driver": "sdrplay"})
-        break
-    except RuntimeError as e:
-        print(f"  | open attempt {attempt}: {e}")
-        time.sleep(1.0)
-if dev is None:
-    sys.exit("SoapySDR could not open the RSPduo in 10 attempts")
-print(f"  | opened on attempt {attempt}")
+# The RSPduo has four modes (single tuner, dual tuner, master, master at
+# 8 MHz). Python with only driver=sdrplay fails with "no match"; naming
+# single-tuner mode opens it (diagnose_soapy_python.sh, 2026-12-19).
+try:
+    dev = SoapySDR.Device("driver=sdrplay,mode=ST")
+except RuntimeError as e:
+    sys.exit(f"SoapySDR could not open the RSPduo: {e}")
+print("  | opened in single-tuner mode")
 info = dev.getHardwareInfo()
 print("  | hardware:", dict(info))
 print("  | antennas:", list(dev.listAntennas(SOAPY_SDR_RX, 0)))
