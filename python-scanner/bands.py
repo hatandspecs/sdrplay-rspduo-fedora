@@ -2,9 +2,23 @@
 
 One entry per segment. Ranges are in MHz. `channels` lists the exact
 frequencies where a service has fixed channels; otherwise the scanner
-checks every `step_khz` from `lo` to `hi`. Where segments overlap (MURS
-inside VHF high, for instance), a channel is labeled with the narrowest
-segment that contains it.
+checks every `step_khz` from `lo` to `hi`.
+
+Every frequency belongs to exactly one group, so a group's checkbox alone
+decides whether it is heard. Where a group lies inside a wider one, the
+wider group gives it up (`owner_map`):
+
+- A gridded group inside another (Marine and Railroad in VHF high), and
+  NOAA, take their whole range: the outer group drops every channel in it
+  and any within half its own spacing of the edges.
+- A group of scattered fixed channels (MURS in VHF high, FRS and GMRS in
+  UHF land mobile, CB sideband in CB) takes only its channels: the outer
+  group drops its channels within half its spacing of them, and keeps the
+  business and public-safety channels in between.
+
+Unchecking the inner group then silences it; it does not fall back to the
+outer group. Groups that only touch at an edge (2 m and VHF high at 148
+MHz) keep one copy of the shared channel, in the narrower group.
 
 Sources: FCC Parts 87 (aviation), 80 (marine), 90 (land mobile), 95
 (FRS, GMRS, MURS) and 97 (amateur), and the ARRL band plans. Activity
@@ -39,15 +53,15 @@ BANDS = [
          who="Citizens Band: 40 license-free channels, 4 W AM. Truckers on channel 19, "
              "channel 9 kept for emergencies, plus farm, hobby and local chatter. When the "
              "11 m band opens, stations from across the country and beyond come in.",
-         notes="Channels 36 to 40 are mostly sideband; check CB sideband to hear them in "
-               "LSB. Weak on the Signal Stick, which is cut for 2 m and 70 cm.",
+         notes="Channels 1 to 35 in AM. Channels 36 to 40 are sideband and belong to CB "
+               "sideband. Weak on the Signal Stick, which is cut for 2 m and 70 cm.",
          default=False, antenna=TUNER2),
     dict(id="cb_ssb", group="CB sideband", lo=27.365, hi=27.405, mode="LSB", step_khz=None,
          channels=[27.365, 27.375, 27.385, 27.395, 27.405],
          who="Single-sideband CB on channels 36 to 40, lower sideband by convention, with "
              "38 LSB the calling channel. Sideband puts all the power into the voice, so it "
              "carries further than AM.",
-         notes="Checked, these five channels play in LSB instead of AM. A station slightly off "
+         notes="Unchecked, these five channels are not scanned. A station slightly off "
                "frequency sounds high or low pitched; it is still the right station.",
          default=False, antenna=TUNER2),
     dict(id="vhf_low", group="VHF low band", lo=30.0, hi=50.0, mode="NFM", step_khz=20,
@@ -77,8 +91,8 @@ BANDS = [
          default=True, antenna=TUNER2),
     dict(id="vhf_high", group="VHF high band", lo=148.0, hi=174.0, mode="NFM", step_khz=12.5,
          who="The busiest analog band: businesses, schools, towing, public works, fire "
-             "and EMS in many counties, plus federal users. The rows below are services "
-             "inside it.",
+             "and EMS in many counties, plus federal users. The services inside it have "
+             "their own rows; uncheck one to leave it out.",
          notes="Much public safety here is now digital (P25), which sounds like a buzz "
                "on FM.", default=True, antenna=TUNER2),
     dict(id="murs", group="MURS", lo=151.82, hi=154.60, mode="NFM", step_khz=None,
@@ -175,18 +189,64 @@ def band_channels(band):
     return [round(f * 1e6) for f in mhz]
 
 
-def channel_map(enabled_ids):
-    """{freq_hz: band} for the enabled bands, labeled by the narrowest band."""
+# Inner groups that take their whole range, though their channels are a
+# list. Gridded inner groups always do.
+OWNS_RANGE = {"noaa"}
+
+
+def _span(b):
+    return b["hi"] - b["lo"]
+
+
+def _tol_hz(b):
+    """Half the group's channel spacing: closer than this is the same channel."""
+    return b["step_khz"] * 500 if b.get("step_khz") else 5_000
+
+
+def contains(outer, inner):
+    return (outer is not inner and outer["lo"] <= inner["lo"] and inner["hi"] <= outer["hi"]
+            and _span(inner) < _span(outer))
+
+
+def owns_range(b):
+    return bool(b.get("step_khz")) or b["id"] in OWNS_RANGE
+
+
+def inner_groups(outer):
+    """The groups lying inside `outer`, which it gives its channels up to."""
+    return [b for b in BANDS if contains(outer, b)]
+
+
+def _given_up(f, outer, inner):
+    tol = _tol_hz(outer)
+    if owns_range(inner):
+        return inner["lo"] * 1e6 - tol < f < inner["hi"] * 1e6 + tol
+    return any(abs(f - g) < tol for g in band_channels(inner))
+
+
+def own_channels(b):
+    """The channels group b keeps after giving up those of groups inside it."""
+    inner = inner_groups(b)
+    return [f for f in band_channels(b) if not any(_given_up(f, b, i) for i in inner)]
+
+
+def owner_map():
+    """{freq_hz: band} for every group, checked or not: each frequency once."""
     out = {}
     for b in BANDS:
-        if b["id"] not in enabled_ids:
-            continue
-        span = b["hi"] - b["lo"]
-        for f in band_channels(b):
+        for f in own_channels(b):
             cur = out.get(f)
-            if cur is None or span < cur["hi"] - cur["lo"]:
+            if cur is None or _span(b) < _span(cur):      # shared edge channel
                 out[f] = b
     return out
+
+
+OWNER = owner_map()
+
+
+def channel_map(enabled_ids):
+    """{freq_hz: band} for the checked groups only."""
+    return {f: b for f, b in OWNER.items() if b["id"] in enabled_ids}
 
 
 BY_ID = {b["id"]: b for b in BANDS}

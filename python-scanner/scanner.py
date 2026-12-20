@@ -34,8 +34,10 @@ import time
 import numpy as np
 from scipy import signal
 
-from bands import BANDS, BY_ID, DEFAULT_LOCKOUTS, TUNER2, channel_map
+from bands import (BANDS, BY_ID, DEFAULT_LOCKOUTS, OWNER, TUNER2, channel_map,
+                   contains, owns_range, _given_up)
 from demod import AUDIO_RATE, ChannelDemod, Channelizer
+from quality import Quality
 
 SWEEP_FS = 8_000_000
 SWEEP_BW = 8_000_000
@@ -67,6 +69,12 @@ DET_HALF_HZ = {"NFM": 4_000, "AM": 3_000, "WFM": 75_000, "LSB": 1_350, "USB": 1_
 DET_CENTER_HZ = {"LSB": -1_650, "USB": 1_650}
 LOCKOUT_TOL_HZ = 3_000
 PEAK_HZ = 10_000               # a hit must be the strongest channel this close
+# Farther out, a hit this far below a channel within SPILL_HZ is that
+# channel's spill, not a station: a strong NFM signal measured 62-65 dB
+# above the next 12.5 kHz channel's own reading in the simulator. Two real
+# stations of similar strength on adjacent channels are both kept.
+SPILL_HZ = 30_000
+SPILL_DB = 20.0
 SKIP_S = 60.0
 # Steady-carrier rule. A bare carrier demodulates to receiver noise only,
 # whose level tracks the SNR: about NOISE_K * 10**(-snr/20) after the voice
@@ -75,6 +83,11 @@ SKIP_S = 60.0
 # above DEAD_MARGIN times the carrier noise is released and skipped.
 # Below DEAD_MIN_SNR the two overlap, so the rule stays out of it.
 DEAD_S = 10.0
+# Noise squelch and P25 detection (quality.py), NFM only, never on a channel
+# tuned by hand. A found channel is checked for the first half second before
+# its audio plays, so a false stop is never heard.
+NOISE_SKIP_S = 60.0               # a channel released as noise is left this long
+DIGITAL_SKIP_S = 600.0            # a P25 control channel transmits for good
 DEAD_MARGIN = 2.5
 DEAD_MIN_SNR = 18.0
 NOISE_K = {"AM": 0.63, "NFM": 0.25}
@@ -85,13 +98,24 @@ HOLD_MODES = {
     "until_quiet": "Until the signal stops",
     "until_quiet_or_timed": "Until it stops or s seconds",
 }
+KNOWN_F = np.array(sorted(OWNER))   # every group's channels, for measuring
 FREQ_RANGE_MHZ = (0.5, 1300.0)      # what the page may tune or add to the skip list
 
 
 def band_for(f):
-    """The narrowest band containing f (Hz), checked or not, for direct tuning.
-    Outside every band: listen in narrow FM on tuner 2."""
+    """The group a typed frequency f (Hz) belongs to, checked or not.
+
+    A channel is its owner's. Between channels it is the narrowest group
+    containing f, except a group of scattered channels (MURS, FRS/GMRS)
+    claims only frequencies beside one of its own. Outside every band:
+    listen in narrow FM on tuner 2."""
+    f = int(round(f))
+    if f in OWNER:
+        return OWNER[f]
     inside = [b for b in BANDS if b["lo"] * 1e6 - 1 <= f <= b["hi"] * 1e6 + 1]
+    inside = [b for b in inside
+              if owns_range(b) or not any(contains(o, b) for o in BANDS)
+              or any(_given_up(f, o, b) for o in BANDS if contains(o, b))]
     if inside:
         return min(inside, key=lambda b: b["hi"] - b["lo"])
     return dict(id=None, group="Outside the band list", mode="NFM", antenna=TUNER2,
@@ -300,6 +324,8 @@ class SoapyRadio:
         self.read(n)
 
     def close(self):
+        if self.dev is None:                      # already closed (the scanner closes on exit)
+            return
         self._pause()
         self.dev.closeStream(self.stream)
         self.dev = None                           # unmakes the device: radio released
@@ -312,7 +338,9 @@ class SimRadio:
 
     Each transmitter is (freq_hz, mode, on_s, off_s, start_s, level): it
     transmits for on_s, is silent for off_s, and repeats, starting at
-    start_s. off_s = 0 means always on. Modulation is a 600 Hz tone.
+    start_s. off_s = 0 means always on. Modulation is a 600 Hz tone, except
+    NOISE (noise about 12 kHz wide: static, as the noise squelch sees it) and
+    P25 (four-level FSK at 4800 symbols/s, +/-600 and +/-1800 Hz).
     """
 
     DEFAULT_TX = [
@@ -335,6 +363,24 @@ class SimRadio:
         self.fs = SWEEP_FS
         self.fc = 146e6
         self.name = "simulator"
+        r = np.random.default_rng(seed + 1)
+        # Periodic tables, so a transmitter is continuous across reads.
+        # Noise 12 kHz wide, made in the frequency domain at 200 kHz so the
+        # table is periodic and nothing of it lands on the next channels.
+        n, fs = 1 << 18, 200_000
+        spec = np.zeros(n, complex)
+        k = int(6_000 * n / fs)
+        spec[:k + 1] = r.standard_normal(k + 1) + 1j * r.standard_normal(k + 1)
+        spec[-k:] = r.standard_normal(k) + 1j * r.standard_normal(k)
+        z = np.fft.ifft(spec)
+        self._noise = z / np.sqrt(np.mean(np.abs(z) ** 2))
+        self._noise_fs = fs
+        lev = np.array([-1800.0, -600.0, 600.0, 1800.0])[r.integers(0, 4, 4096)]
+        self._p25 = lev
+        # Phase at each symbol center, frequency linear between centers.
+        T = 1 / 4800
+        steps = 2 * np.pi * T * (lev + np.roll(lev, -1)) / 2
+        self._p25_ph = np.concatenate(([0.0], np.cumsum(steps)))
 
     def configure(self, fs, bw, antenna):
         self.fs = fs
@@ -371,6 +417,21 @@ class SimRadio:
                 carrier = carrier * (1 + 0.6 * np.sin(2 * np.pi * 600 * t))
             elif mode == "LSB":                      # a 1 kHz tone on lower sideband
                 carrier = np.exp(2j * np.pi * (df - 1000) * t)
+            elif mode == "NOISE":
+                u = (t * self._noise_fs) % len(self._noise)
+                i = np.floor(u).astype(np.int64)
+                w = u - i
+                z = self._noise[i] * (1 - w) + self._noise[(i + 1) % len(self._noise)] * w
+                carrier = carrier * z
+            elif mode == "P25":
+                T, P = 1 / 4800, len(self._p25)
+                k = np.floor(t / T).astype(np.int64)
+                tau = t - k * T
+                j = k % P
+                v0, v1 = self._p25[j], self._p25[(j + 1) % P]
+                ph = ((k // P) * self._p25_ph[-1] + self._p25_ph[j]
+                      + 2 * np.pi * (v0 * tau + (v1 - v0) * tau ** 2 / (2 * T)))
+                carrier = carrier * np.exp(1j * ph)
             elif mode == "WFM":                      # 1 kHz tone at 50 kHz deviation
                 carrier = np.exp(2j * np.pi * df * t
                                  + 1j * (50_000 / 1000) * np.sin(2 * np.pi * 1000 * t))
@@ -381,6 +442,15 @@ class SimRadio:
     def close(self):
         pass
 
+
+
+def added_positions(enabled):
+    """{group id: tuner positions it adds to a sweep of the other checked
+    groups}, for the Bands tab. Overlapping and neighboring groups share
+    positions, so a group's own count overstates what it costs."""
+    base = {i: len(plan_windows(channel_map(set(enabled) - {i}), 0)) for i in BY_ID}
+    full = {i: len(plan_windows(channel_map(set(enabled) | {i}), 0)) for i in BY_ID}
+    return {i: full[i] - base[i] for i in BY_ID}
 
 def channel_snr_db(psd, freqs, chans, half_hz):
     """Mean power at each channel against the median bin, in dB."""
@@ -416,7 +486,11 @@ class Scanner:
         self.holds = 0
         self.squelch_db = 10.0              # default; bands may set their own
         self.settings_path = settings_path
-        self.band_sq = self._load_settings().get("band_squelch", {})
+        saved = self._load_settings()
+        self.band_sq = saved.get("band_squelch", {})
+        self.noise_sq = saved.get("noise_squelch", True)
+        self.p25_skip = saved.get("p25_skip", True)
+        self.use_skips = saved.get("use_skips", True)
         self.hang_s = 2.0
         self.hold = "until_quiet"
         self.hold_s = 10.0
@@ -460,7 +534,8 @@ class Scanner:
     def _save_settings(self):
         if self.settings_path:
             with open(self.settings_path, "w") as fh:
-                json.dump(dict(band_squelch=self.band_sq), fh, indent=1)
+                json.dump(dict(band_squelch=self.band_sq, noise_squelch=self.noise_sq,
+                               p25_skip=self.p25_skip, use_skips=self.use_skips), fh, indent=1)
 
     def squelch_for(self, band):
         """The band's own squelch if it has one, else the default."""
@@ -472,7 +547,9 @@ class Scanner:
                 json.dump(self.lockouts, fh, indent=1)
 
     def is_locked_out(self, f, skips=True):
-        if any(abs(f - lo["mhz"] * 1e6) <= LOCKOUT_TOL_HZ for lo in self.lockouts):
+        """On the skip list (while it is in use), or skipped for a while."""
+        if self.use_skips and any(abs(f - lo["mhz"] * 1e6) <= LOCKOUT_TOL_HZ
+                                  for lo in self.lockouts):
             return True
         if not skips:
             return False
@@ -499,6 +576,10 @@ class Scanner:
                 self._save_settings()
         elif name == "hang":
             self.hang_s = float(kw["s"])
+        elif name in ("noise_squelch", "p25_skip", "use_skips"):
+            setattr(self, {"noise_squelch": "noise_sq", "p25_skip": "p25_skip",
+                           "use_skips": "use_skips"}[name], bool(kw["on"]))
+            self._save_settings()
         elif name == "hold":
             if kw.get("mode") in HOLD_MODES:
                 self.hold = kw["mode"]
@@ -546,7 +627,8 @@ class Scanner:
         elif name == "lockout_add":
             mhz = round(float(kw["mhz"]), 4)
             lo, hi = FREQ_RANGE_MHZ
-            if lo <= mhz <= hi and not self.is_locked_out(mhz * 1e6, skips=False):
+            listed = any(abs(mhz * 1e6 - lo_["mhz"] * 1e6) <= LOCKOUT_TOL_HZ for lo_ in self.lockouts)
+            if lo <= mhz <= hi and not listed:
                 self.lockouts.append(dict(mhz=mhz, why="Added by hand on the page"))
                 self.lockouts.sort(key=lambda d: d["mhz"])
                 self._save_lockouts()
@@ -558,9 +640,17 @@ class Scanner:
             self._save_lockouts()
         self.status()
 
+    def _known_in(self, c):
+        """Every group's channels within one window of center c, outside
+        the DC mask."""
+        lo, hi = np.searchsorted(KNOWN_F, [c - USABLE_HZ, c + USABLE_HZ], side="right")
+        f = KNOWN_F[lo:hi]
+        return [int(x) for x in f[np.abs(f - c) > DC_MASK_HZ]]
+
     def _replan(self):
         self.chan = channel_map(self.enabled)
         self.windows = plan_windows(self.chan, self.parity)
+        self.added = added_positions(self.enabled)
         self.win_i = 0
         if hasattr(self, "pos"):                    # not during __init__
             self._seat()
@@ -570,9 +660,10 @@ class Scanner:
         st = dict(type="state", enabled=sorted(self.enabled), squelch=self.squelch_db,
                     band_squelch=self.band_sq,
                     hang=self.hang_s, hold=self.hold, hold_s=self.hold_s,
+                    noise_squelch=self.noise_sq, p25_skip=self.p25_skip, use_skips=self.use_skips,
                     hold_modes=HOLD_MODES, paused=self.paused, powered=self.powered,
                     direction=self.direction, seek=self.seek, lockouts=self.lockouts,
-                    windows=len(self.windows), radio=self.radio.name)
+                    windows=len(self.windows), added=self.added, radio=self.radio.name)
         if self.tap:                            # only with --experimental-classify
             st["experimental"] = self.tap.state()
         return st
@@ -590,7 +681,8 @@ class Scanner:
             m.update(mode="locked", f=L["f"], group=L["band"]["group"],
                      band=L["band"]["id"], demod=L["band"]["mode"], snr=L["snr"],
                      open=L["open"], held=round(self.clock - L["start"], 1),
-                     manual=L["manual"], parked=L["park"])
+                     manual=L["manual"], parked=L["park"], checking=not L["admitted"],
+                     noisy=L["noisy"])
         else:
             m.update(mode="scanning", window=self.last_window, pos=self.pos)
         if self.tap:
@@ -652,9 +744,13 @@ class Scanner:
         x = self._read(NFFT * FRAMES)
         off, psd = block_psd(x, SWEEP_FS, NFFT)
         freqs = c + off
+        # Measure every known channel in view, checked or not, so a signal
+        # on an unchecked group's channel is seen where it peaks and does
+        # not make a checked neighbor a few kHz away look like a hit.
+        known = self._known_in(c)
         fs_, ss_ = [], []
         for mode in DET_HALF_HZ:
-            group = [f for f in chans if self.chan[f]["mode"] == mode]
+            group = [f for f in known if OWNER[f]["mode"] == mode]
             if group:
                 at = [f + DET_CENTER_HZ.get(mode, 0) for f in group]
                 snr, _ = channel_snr_db(psd, freqs, at, DET_HALF_HZ[mode])
@@ -662,7 +758,10 @@ class Scanner:
                 ss_ += list(snr)
         order = np.argsort(fs_)
         fa, sa = np.array(fs_)[order], np.array(ss_)[order]
-        sq = np.array([self.squelch_for(self.chan[int(f)]) for f in fa])
+        # Only checked channels in this window can be stopped on.
+        mine = set(chans)
+        sq = np.array([self.squelch_for(self.chan[int(f)]) if int(f) in mine else np.inf
+                       for f in fa])
         d = self.direction
         best = None
         for i in np.where(sa >= sq)[0]:
@@ -673,6 +772,8 @@ class Scanner:
             near = np.abs(fa - f) <= PEAK_HZ
             if s < sa[near].max() or self.is_locked_out(f):
                 continue
+            if sa[np.abs(fa - f) <= SPILL_HZ].max() - s >= SPILL_DB:
+                continue                            # a stronger neighbor's spill
             if self.pos is not None and (f - self.pos) * d <= 0:
                 continue                            # behind the cursor
             # The next signal in the scan direction, not the strongest.
@@ -720,6 +821,9 @@ class Scanner:
                            wall=time.strftime("%H:%M:%S"), manual=manual,
                            park=manual or self.seek,
                            demod=ChannelDemod(fs, off, band["mode"]))
+        check = not manual and band["mode"] == "NFM" and (self.noise_sq or self.p25_skip)
+        self.locked.update(q=Quality() if check else None, admitted=not check,
+                           pending=[], noisy=False, p25_hits=0)
         self.blocks = 0
         self.holds += 1
         if self.tap:
@@ -732,9 +836,15 @@ class Scanner:
         md = L["band"]["mode"]
         snr, _ = channel_snr_db(psd, freqs, [L["off"] + DET_CENTER_HZ.get(md, 0)], DET_HALF_HZ[md])
         L["snr"] = float(snr[0])
-        L["open"] = L["snr"] >= self.squelch_for(L["band"]) - 3
         audio = L["demod"].process(x)
-        if L["open"]:
+        if L["q"] is not None and self._check_quality(L):
+            return                                         # released
+        L["open"] = L["snr"] >= self.squelch_for(L["band"]) - 3 and not L["noisy"]
+        if L["open"] and not L["admitted"]:
+            L["last_open"] = self.clock
+            L["peak"] = max(L["peak"], L["snr"])
+            L["pending"].append(audio)                     # played once it passes
+        elif L["open"]:
             L["last_open"] = self.clock
             k = NOISE_K.get(L["band"]["mode"])            # none measured for WFM
             if (k is None or L["snr"] < DEAD_MIN_SNR
@@ -744,7 +854,7 @@ class Scanner:
             self.on_audio(audio)
             if self.tap:
                 self.tap.audio(L, audio)
-        else:
+        elif L["admitted"]:
             self.on_audio(np.zeros_like(audio))
         self.blocks += 1
         if self.blocks % 4 == 0:
@@ -769,6 +879,40 @@ class Scanner:
             elif self.clock - L["last_audio"] > DEAD_S:
                 self.skips[L["f"]] = self.clock + SKIP_S
                 self._release("steady carrier, no audio")
+
+    def _check_quality(self, L):
+        """Noise squelch and P25 detection; True if the channel was released.
+
+        Until the first verdict (half a second) the audio is held back. Then
+        every 100 ms: no FM quieting mutes the channel (the hang time then
+        releases it), and P25 twice in a row releases it."""
+        q = L["q"]
+        q.push(L["demod"].bb)
+        if not q.ready() or (L["admitted"] and self.blocks % 2):
+            return False
+        m = q.measure()
+        L["quality"] = m
+        L["p25_hits"] = L["p25_hits"] + 1 if (m["p25"] and self.p25_skip) else 0
+        if L["p25_hits"] >= (2 if L["admitted"] else 1):
+            self.skips[L["f"]] = self.clock + DIGITAL_SKIP_S
+            self._release("P25 digital")
+            return True
+        L["noisy"] = bool(m["noise"] and self.noise_sq)
+        if L["noisy"] and not L["admitted"]:
+            # Noise is not channelized: the channels beside it carry the same
+            # burst at the same level, so leave them too, or the scanner
+            # stops on each in turn (5 kHz steps on 2 m).
+            lo, hi = np.searchsorted(KNOWN_F, [L["f"] - PEAK_HZ, L["f"] + PEAK_HZ + 1])
+            for g in KNOWN_F[lo:hi]:
+                self.skips[int(g)] = self.clock + NOISE_SKIP_S
+            self._release("no FM quieting (noise or digital)")
+            return True
+        if not L["admitted"] and not L["noisy"]:
+            L["admitted"] = True
+            for a in L["pending"]:
+                self.on_audio(a)
+            L["pending"] = []
+        return False
 
     def _release(self, why):
         L = self.locked

@@ -43,10 +43,10 @@ def step_hz(b):
 def band_table():
     """The bands as the page shows them, with windows per band for the
     "Positions" column."""
-    from bands import band_channels
+    from bands import inner_groups, own_channels
     rows = []
     for b in BANDS:
-        n = len(plan_windows({f: b for f in band_channels(b)}, 0))
+        n = len(plan_windows({f: b for f in own_channels(b)}, 0))
         rows.append(dict(id=b["id"], group=b["group"],
                          range=f"{b['lo']:g} to {b['hi']:g}", who=b["who"],
                          notes=b["notes"], mode=b["mode"], default=b["default"],
@@ -54,7 +54,7 @@ def band_table():
                                else f"{len(b['channels'])} channels"),
                          tuner="Tuner 1" if b["antenna"].startswith("Tuner 1") else "Tuner 2",
                          lo=b["lo"], hi=b["hi"], step_hz=step_hz(b), grid=bool(b.get("step_khz")),
-                         windows=n))
+                         windows=n, excludes=[i["group"] for i in inner_groups(b)]))
     return rows
 
 

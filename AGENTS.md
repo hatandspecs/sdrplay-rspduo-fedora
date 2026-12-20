@@ -116,12 +116,44 @@ renamed later, at the user's decision.
   master squelch and hang sit in the left panel's Settings.
 - **CB and CB sideband (added 2026-12-19).** CB is 40 AM channels as
   an explicit list (the gaps are the old radio-control frequencies).
-  `cb_ssb` overlaps channels 36 to 40 in LSB, the US convention; checked,
-  it wins by the narrowest-band rule, and unchecked those channels stay
-  AM. LSB/USB in `demod.py` use a complex band-pass (passes -3000 to
+  `cb_ssb` owns channels 36 to 40 in LSB, the US convention; unchecked,
+  they are not scanned at all (the user wants no AM there). LSB/USB in `demod.py` use a complex band-pass (passes -3000 to
   -300 Hz for LSB, at least 61 dB rejection of the other side) and a slow
   AGC. Detection measures the sideband itself (`DET_CENTER_HZ`), since
   there is no carrier.
+- **Every frequency has one owner (`bands.owner_map`, 2026-12-19).** The
+  user's rule: unchecking a group inside another must silence it, not
+  hand it back to the outer group. Gridded inner groups and NOAA
+  (`OWNS_RANGE`) take their whole range from the outer group; MURS,
+  FRS/GMRS and CB sideband take only their channels. Before this,
+  "narrowest wins" kept 37 Railroad/VHF high pairs 2.5 to 5 kHz apart
+  (15 vs 12.5 kHz grids) and one at MURS 151.82. A new group needs no
+  flag unless it is a channel list that should own its whole range.
+- **Spill needs unchecked channels measured.** `_sweep_step` measures
+  every owner channel in the window (`KNOWN_F`) but stops only on
+  checked ones, and a hit counts only if nothing within `SPILL_HZ` (30
+  kHz) is `SPILL_DB` (20 dB) stronger. `PEAK_HZ` (10 kHz) alone never
+  compared 12.5 kHz neighbors, so a strong station could also stop the
+  scan on the channel beside it. The leak test fails if either piece is
+  removed (checked by disabling the measurement).
+- **Noise squelch and P25 detection (`quality.py`, 2026-12-19).** Built
+  from a radio survey of 111 scanner stops plus 3 s on each of the
+  user's 32 hand skips; the thresholds and the recordings' numbers are
+  in `python-scanner/README.md`. Two lessons: the noise test must use
+  the absolute 5-10 kHz discriminator level (58 dB re 1 Hz rms; pure
+  noise is 67.6), because its ratio to the voice band calls every pause
+  in a conversation noise; and P25 control channels look like clean FM
+  on noise alone (quiet discriminator, steady envelope), so they need
+  their own test (flat band to 2.4 kHz, four levels). NFM only, never on
+  a typed frequency; a found channel's audio is held for the first half
+  second. Toggles, with "Use skip list", persist in
+  `scanner_settings.json`, all on by default.
+- **Headless Chrome hangs, not errors, on a page script that never
+  settles.** A state handler that forced a band-table redraw hung
+  `--virtual-time-budget` and `--timeout` alike, with a blank page and
+  nothing in the console. To find such a fault, bisect on a scratch copy
+  of `python-scanner/`, served with `--source sim`; serving the HTML
+  statically renders fine and hides it.
 - **Tuning step.** ↑ ↓ and the wheel step by the page's Tuning step.
   Auto uses the narrowest gridded group's channel spacing, or a list
   group's closest spacing (`step_hz` in `band_table`). A single selected

@@ -56,6 +56,7 @@
   tr.off td:not(:first-child) { color:var(--dim); }
   tr.active td { background:#173024; }
   td.range, td.mode { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  td.range .excl { white-space:normal; max-width:14em; }
   td .notes { color:var(--warn); font-size:12px; margin-top:3px; }
   .small { color:var(--dim); font-size:12px; }
   #log td, #lockouts td { font-variant-numeric:tabular-nums; }
@@ -112,6 +113,12 @@
       <div class="setrow"><span>Volume</span><input id="vol" type="range" min="0" max="2" step="0.05" value="1"><span class="num" id="volv"> 100%</span></div>
       <div class="setrow"><span>Master squelch</span><input id="sq" type="range" min="0" max="40" step="1"><span class="num" id="sqv"></span></div>
       <div class="setrow"><span>Hang</span><input id="hang" type="range" min="0.5" max="8" step="0.5"><span class="num" id="hangv"></span></div>
+      <div class="setlabel">Skip list and signal checks</div>
+      <div class="seg">
+        <button id="useskips" title="On: never stop on a frequency in the Skip list tab. Off: ignore the list (timed skips still apply)">Use skip list</button>
+        <button id="noisesq" title="Narrow FM: release a channel whose audio is only noise (no FM quieting); checked before its audio plays">Noise squelch</button>
+        <button id="p25skip" title="Narrow FM: release P25 digital channels and skip them for 10 minutes">Skip P25 digital</button>
+      </div>
       <div class="setlabel">Tuning step (&uarr; &darr; and the mouse wheel on the frequency)</div>
       <div class="seg seg3" id="tstep"></div>
       <div class="setlabel">When a signal is found</div>
@@ -130,7 +137,7 @@
     </div>
     <div id="tab-bands" class="tabpane">
       <table id="bands">
-        <thead><tr><th></th><th>Group</th><th>Range (MHz)</th><th>Who uses it</th><th>Mode, step</th><th>Positions</th><th title="Check to override the master squelch with this group's own">Override master squelch (dB)</th></tr></thead>
+        <thead><tr><th></th><th>Group</th><th>Range (MHz)</th><th>Who uses it</th><th>Mode, step</th><th title="Tuner positions this group adds to a sweep of the other checked groups">Positions added</th><th title="Check to override the master squelch with this group's own">Override master squelch (dB)</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -170,6 +177,15 @@
         After a time limit, the channel waits out at least one full sweep before the scanner can
         stop there again. In the two "until the signal stops" settings, a strong carrier with no
         audio for 10 s is skipped for 60 s.</p>
+      <p><b>Skip list and signal checks.</b> <i>Use skip list</i> off ignores every entry on
+        the Skip list tab, the clock harmonics included; timed skips still apply. The two
+        checks work on narrow FM channels the scanner finds, never on one typed or stepped
+        to. Each such channel is listened to for half a second before its audio plays
+        ("checking the signal"). <i>Noise squelch</i> releases a channel that does not quiet
+        the way a real FM signal does, which is static, a signal too weak to hear, or
+        digital traffic, and leaves it for 60 s; later in a transmission it mutes the noise
+        and the hang time ends the stop. <i>Skip P25 digital</i> releases P25 channels, the
+        steady buzz of public-safety control channels, and leaves them for 10 minutes.</p>
     </div>
   </section>
 </div>
@@ -197,10 +213,10 @@ function drawBands() {
     tr.className = on ? "" : "off";
     tr.innerHTML = `<td><input type="checkbox" class="scan" ${on ? "checked" : ""}></td>
       <td><b>${esc(b.group)}</b><div class="small">${esc(b.tuner)}</div></td>
-      <td class="range">${esc(b.range)}</td>
+      <td class="range">${esc(b.range)}${b.excludes.length ? `<div class="small excl">excludes ${esc(b.excludes.join(", "))}</div>` : ""}</td>
       <td>${esc(b.who)}${b.notes ? `<div class="notes">${esc(b.notes)}</div>` : ""}</td>
       <td class="mode">${esc(b.mode)}<div class="small">${esc(b.step)}</div></td>
-      <td class="range">${b.windows}</td>
+      <td class="range pos">${S.added && S.added[b.id] != null ? S.added[b.id] : b.windows}</td>
       <td class="sq"><input type="checkbox" class="own" title="Override the master squelch for this group">
         <input type="number" class="sqdb" min="0" max="60" step="1"></td>`;
     tr.querySelector("input.scan").onchange = () => {
@@ -230,7 +246,7 @@ function syncBandSquelch() {
 }
 
 function drawLockouts() {
-  $("skipcount").textContent = `(${(S.lockouts || []).length})`;
+  drawSkipCount();
   const tb = $("lockouts").tBodies[0];
   tb.innerHTML = "";
   for (const lo of S.lockouts || []) {
@@ -282,9 +298,13 @@ function status(m) {
   if (m.hold_s != null && document.activeElement !== $("holds")) $("holds").value = m.hold_s;
   if (m.squelch != null && document.activeElement !== $("sq")) { $("sq").value = m.squelch; showSq(m.squelch); }
   if (m.hang != null && document.activeElement !== $("hang")) { $("hang").value = m.hang; showHang(m.hang); }
+  for (const [id, key] of [["useskips", "use_skips"], ["noisesq", "noise_squelch"], ["p25skip", "p25_skip"]])
+    if (m[key] != null) $(id).classList.toggle("on", m[key]);
+  if (m.use_skips != null) { S.use_skips = m.use_skips; drawSkipCount(); }
   if (m.band_squelch && (JSON.stringify(m.band_squelch) !== JSON.stringify(S.band_squelch) || m.squelch !== S.squelch)) {
     S.band_squelch = m.band_squelch; S.squelch = m.squelch; syncBandSquelch();
   }
+  if (m.added && JSON.stringify(m.added) !== JSON.stringify(S.added)) { S.added = m.added; drawAdded(); }
   if (JSON.stringify(m.enabled) !== JSON.stringify(S.enabled)) { S.enabled = m.enabled; drawBands(); }
   if (JSON.stringify(m.lockouts) !== JSON.stringify(S.lockouts)) { S.lockouts = m.lockouts; drawLockouts(); }
   $("pause").classList.toggle("on", m.paused);
@@ -307,7 +327,8 @@ function status(m) {
     $("group").textContent = `${m.group} \u00b7 ${m.demod}`;
     $("level").innerHTML = `${num(m.snr.toFixed(1), 5)} dB above noise`;
     $("held").innerHTML = `here ${num(Math.min(999, Math.round(m.held)), 3)} s`;
-    $("sigstate").textContent = m.open ? "" : (m.hold === "park" || m.parked || m.paused)
+    $("sigstate").textContent = m.checking ? "checking the signal" : m.noisy ? "noise only, muted"
+      : m.open ? "" : (m.hold === "park" || m.parked || m.paused)
       ? "signal gone, holding" : "signal gone, hang time";
     $("bar").style.width = Math.max(0, Math.min(100, m.snr * 2)) + "%";
     const row = $("band-" + m.band); if (row) row.classList.add("active");
@@ -539,6 +560,18 @@ document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
   document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === b));
   document.querySelectorAll(".tabpane").forEach(p => p.hidden = p.id !== b.dataset.tab);
 });
+function drawAdded() {
+  for (const b of S.bands || []) {
+    const td = $("band-" + b.id) && $("band-" + b.id).querySelector("td.pos");
+    if (td && S.added[b.id] != null) td.textContent = S.added[b.id];
+  }
+}
+function drawSkipCount() {
+  const n = (S.lockouts || []).length;
+  $("skipcount").textContent = S.use_skips === false ? `(${n}, ignored)` : `(${n})`;
+}
+for (const [id, cmd] of [["useskips", "use_skips"], ["noisesq", "noise_squelch"], ["p25skip", "p25_skip"]])
+  $(id).onclick = () => send({cmd, on: !$(id).classList.contains("on")});
 $("skip").onclick = () => send({cmd: "skip"});
 $("lockout").onclick = () => send({cmd: "lockout"});
 function drawHold(modes, cur) {

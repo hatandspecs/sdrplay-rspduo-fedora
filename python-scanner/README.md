@@ -57,7 +57,7 @@ transport buttons, and Settings.
 - **VFO.** Reads `XXX.XXX.XXX` MHz. One click selects the whole number,
   a second click a three-digit block, a third a single digit to
   overwrite. Typing a frequency and pressing Enter tunes there, in the
-  mode of the narrowest group containing it, and holds. ↑ ↓ and the
+  mode of the group that owns it (checked or not), and holds. ↑ ↓ and the
   mouse wheel step by the selected digit's place value, or by the Tuning
   step when no single digit is selected.
 - **Readout.** Fixed-width lines that do not change size: scan state,
@@ -74,7 +74,16 @@ transport buttons, and Settings.
   | Skip for 60 s | Leave this channel and resume |
   | Add to skip list | Skip this frequency permanently and resume |
 
-- **Settings.** Volume, master squelch, hang time, Tuning step (Auto,
+- **Settings.** Volume, master squelch, hang time, three toggles (all
+  on by default; see "Noise squelch and P25 detection" below):
+
+  | Toggle | On | Off |
+  |---|---|---|
+  | Use skip list | Never stop on an entry in the Skip list tab | Ignore the whole list, clock harmonics included; timed skips still apply |
+  | Noise squelch | Release a narrow FM channel that is only noise | Stop on anything above the squelch |
+  | Skip P25 digital | Release P25 channels and leave them 10 minutes | Play them |
+
+  Then Tuning step (Auto,
   5, 10, 12.5, 25 or 100 kHz; Auto uses the narrowest group's channel
   spacing), and *When a signal is found*:
 
@@ -89,9 +98,11 @@ transport buttons, and Settings.
 
 **Right panel, as tabs.**
 
-- **Bands to scan.** Check the groups to sweep. Each group uses the
-  master squelch unless its "Override master squelch" box is checked,
-  which gives it its own level in dB.
+- **Bands to scan.** Check the groups to sweep. Positions added is how
+  many tuner positions a group adds to a sweep of the other checked
+  groups; groups that overlap or sit close together share positions.
+  Each group uses the master squelch unless its "Override master
+  squelch" box is checked, which gives it its own level in dB.
 - **Heard.** Recent stops: time, frequency, group, length, peak level,
   and why the stop ended.
 - **Skip list.** Every skipped frequency, each with a delete button.
@@ -125,9 +136,28 @@ US allocations, in band order. Mode is what the scanner demodulates.
 | 33 cm amateur | 902–928 | NFM | 25 | no |
 | 23 cm amateur | 1240–1300 | NFM | 25 | no |
 
-Where groups overlap, the narrowest wins. With CB sideband checked,
-channels 36 to 40 play in LSB, the US convention for sideband on CB;
-unchecked, they stay AM. The group list lives in `bands.py`, each group
+**Every frequency belongs to one group**, so a group's checkbox alone
+decides whether it is heard. A group inside a wider one is cut out of
+it:
+
+| Outer group | Gives up | How much |
+|---|---|---|
+| VHF high band | Marine VHF, Railroad, NOAA Weather Radio | Their whole range |
+| VHF high band | MURS | Its 5 channels only |
+| UHF land mobile | FRS and GMRS | Its 30 channels only |
+| CB radio | CB sideband | Channels 36 to 40 |
+
+"Whole range" also removes outer channels within half the outer
+spacing of the range's edges; "channels only" removes outer channels
+within half the outer spacing of each inner channel and keeps the
+business and public-safety channels between them. Unchecking an inner
+group silences it rather than handing it back to the outer group, so
+CB channels 36 to 40 are only ever scanned in LSB, the US convention for
+sideband on CB. Groups that only touch at an edge (2 m and VHF high at
+148 MHz) keep one copy of the shared channel, in the narrower group.
+The Bands tab lists each outer group's exclusions under its range.
+
+The group list lives in `bands.py`, each group
 with its antenna input (all on `Tuner 2 50 ohm` today). The RSPduo
 itself tunes to 2 GHz; the scanner's 0.5–1300 MHz limit
 (`FREQ_RANGE_MHZ` in `scanner.py`) follows the group list.
@@ -156,6 +186,60 @@ every stop made the SDRplay API service stop responding.
 the scanner is busy. A retune clears the queue and discards samples read
 before it. Dropped samples are counted as listening or sweeping and
 shown on the page.
+
+**Spill.** A strong station shows up on the channels beside it. Every
+group's channels in view are measured, checked or not, and a hit counts
+only where the signal peaks (within 10 kHz) and only if no channel
+within 30 kHz is 20 dB or more stronger. In the simulator a strong NFM
+station reads 62 to 65 dB above the next 12.5 kHz channel, so this
+removes spill and still keeps two real stations of similar strength on
+adjacent channels. Measuring unchecked channels is what stops a strong
+NOAA station, unchecked, from stopping the scan on VHF high's 162.3875.
+
+**Noise squelch and P25 detection** (`quality.py`). Power above the
+noise floor cannot tell a voice from static, a signal too weak to hear,
+or a digital channel; on 2026-12-19 most of the scanner's bad stops
+passed a 10 dB squelch, and P25 control channels read up to 30 dB. Both
+checks look at the FM discriminator output of the held channel at
+25 kHz over the last half second, and run on narrow FM channels the
+scanner finds, never on one typed or stepped to.
+
+- **Before the audio plays.** A found channel is checked for its first
+  half second, its audio held back meanwhile ("checking the signal" on
+  the readout) and then played in full. A failing channel is released
+  without a sound of it reaching the speaker.
+- **Noise squelch.** A carrier quiets the discriminator: noise between
+  5 and 10 kHz falls as the signal rises, talking or not. With no
+  signal it sits at 67.6 dB re 1 Hz rms, set by the channel filter. A
+  channel is noise unless that band is under 58 dB. Released at the
+  start, it and every channel within 10 kHz (which carry the same
+  noise) are left for 60 s ("no FM quieting (noise or digital)");
+  later in a transmission it mutes the channel, and the hang time ends
+  the stop. Measuring the absolute level rather than its ratio to the
+  voice band keeps pauses in a conversation open.
+- **P25.** Phase 1 (C4FM) is four-level FSK at 4800 symbols/s, ±600 and
+  ±1800 Hz. Its discriminator output is a flat band ending sharply at
+  2.4 kHz, steady in level, about 1.1 to 1.5 kHz rms, with the low
+  kurtosis of four equally likely levels; every one of those must hold
+  (`P25_RULES`). Detected at the start, or twice running later, the
+  channel is released ("P25 digital") and left for 10 minutes, since a
+  control channel never stops.
+
+Measured on the radio, 2026-12-19, from 111 scanner stops and 3 s on
+each of 32 hand-skipped frequencies:
+
+| Recording | 5–10 kHz noise (dB) | P25 rule |
+|---|---|---|
+| Pure noise | 67.1 to 68.3 | never |
+| Weak or noise-like stops | 58 to 63 | never |
+| FM voice (146.43 MHz), pauses included | 33 to 43 | never |
+| P25 control channels (7) | 35 and 52 (the two measured) | 91 to 100 % of half-second windows |
+
+The seven P25 channels were 161.8125, 161.8875, 454.075, 454.9, 461.3,
+463.975 and 464.75 MHz. Strong digital that is not P25 (DMR, 6.25 kHz
+NXDN-like signals) fails the noise squelch instead, since it never
+quiets the discriminator. Each check costs about 5 ms per 100 ms. AM
+and sideband are not checked.
 
 **The radio's own signals.** The DC spike at the tuned center is avoided
 twice: each position ignores 150 kHz around its center, and alternate
@@ -237,7 +321,7 @@ measured over the sideband itself, not the channel center.
 | File | Holds | Default |
 |---|---|---|
 | `scanner_lockouts.json` | The skip list | Clock harmonics on channels, 144.3842 MHz (a steady local carrier) and 144.390 MHz APRS, used until the file exists |
-| `scanner_settings.json` | Per-group squelch overrides | None |
+| `scanner_settings.json` | Per-group squelch overrides, and the three toggles | No overrides; toggles on |
 
 Both are gitignored. `--source sim` writes neither.
 
@@ -290,9 +374,13 @@ then 15 kHz low-pass to 50 kHz mono audio.
 ## Tests
 
 Two tiers. The first needs no radio: synthetic signals and the
-simulator, about 10 minutes because the simulator produces the full
-8 MS/s. `test_classify.py` skips its model tests until
-`fetch_yamnet.sh` has run.
+simulator, about 15 minutes because the simulator produces the full
+8 MS/s (generating it is about 70% of the run time). Besides tone
+transmitters, `SimRadio` has `NOISE` (static about 12 kHz wide, reading
+66.6 dB where the radio's reads 67.6) and `P25` (four-level FSK at
+4800 symbols/s) for the noise squelch and P25 tests.
+`test_classify.py` skips its model tests until `fetch_yamnet.sh` has
+run.
 
 ```bash
 cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python -m pytest -q test_fm_radio.py test_scanner.py test_classify.py
@@ -332,6 +420,7 @@ twice the 29 ms and 0.6 s measured before the reader thread.
 | `scanner.py` | Sweep, detection, hold modes, skip list; `SoapyRadio` (reader thread) and `SimRadio` |
 | `bands.py` | The group list and the clock-harmonic skip defaults |
 | `demod.py` | `Channelizer` and `ChannelDemod` (NFM, AM, WFM, LSB, USB) |
+| `quality.py` | Noise squelch and P25 detection for a held NFM channel |
 | `soapy_env.py` | Points SoapySDR at this env's driver, quiets its logging, counts overflows |
 | `fm_radio.py` | Terminal FM receiver |
 | `classify.py` | Experimental YAMNet gate and recorder |

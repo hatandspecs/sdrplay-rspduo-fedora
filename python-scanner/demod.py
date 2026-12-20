@@ -96,6 +96,7 @@ class ChannelDemod:
         x, self.zi = signal.lfilter(self.taps, 1, x, zi=self.zi)
         x = x[self.skip::self.decim]
         self.skip = (self.skip - len(iq)) % self.decim
+        self.bb = x                    # the channel at 25 kHz (250 kHz for WFM), for quality checks
         if not len(x):
             return np.zeros(0)
         if self.mode == "WFM":

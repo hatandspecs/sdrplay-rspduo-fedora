@@ -51,11 +51,59 @@ def test_every_channel_covered_by_one_of_two_sweeps():
     assert seen == set(chan)
 
 
-def test_narrowest_band_labels_a_channel():
+def test_each_frequency_belongs_to_one_group():
+    from bands import OWNER
     chan = channel_map({"vhf_high", "murs", "noaa"})
     assert chan[154_570_000]["id"] == "murs"
     assert chan[162_400_000]["id"] == "noaa"
     assert chan[150_000_000]["id"] == "vhf_high"
+    # No two groups keep channels a few kHz apart (Railroad's 15 kHz grid
+    # against VHF high's 12.5 kHz one used to leave 37 such pairs).
+    f = np.array(sorted(OWNER))
+    assert not [(a, b) for a, b in zip(f[:-1], f[1:])
+                if b - a < 5_000 and OWNER[a]["id"] != OWNER[b]["id"]]
+
+
+def test_unchecked_inner_group_is_not_heard_through_outer():
+    vhf = channel_map({"vhf_high"})
+    assert not [f for f in vhf if 156_000_000 <= f <= 157_425_000]        # Marine
+    assert not [f for f in vhf if 160_210_000 <= f <= 161_570_000]        # Railroad
+    assert not [f for f in vhf if 162_390_000 <= f <= 162_560_000]        # NOAA
+    assert 154_570_000 not in vhf and 151_812_500 in vhf                  # MURS channels only
+    assert 27_385_000 not in channel_map({"cb"})                          # CB sideband
+    assert 462_562_500 not in channel_map({"uhf"})                        # FRS
+    assert 463_000_000 in channel_map({"uhf"})                            # business, kept
+
+
+def test_unchecked_station_does_not_leak_into_a_checked_neighbor():
+    # NOAA and a railroad channel, both always on, with only VHF high
+    # checked: their spill into 162.3875 or 160.2125 must not stop the scan.
+    # Strong enough to read 14 dB on 162.3875 without that measurement.
+    tx = [(162_400_000, "NFM", 1.0, 0.0, 0.0, 0.3),
+          (160_215_000, "NFM", 1.0, 0.0, 0.0, 0.3)]
+    s = Scanner(SimRadio(tx=tx), enabled={"vhf_high"})
+    assert lock_events(s, 8) == [] and s.locked is None
+    s = Scanner(SimRadio(tx=tx), enabled={"vhf_high", "noaa"})
+    lock_events(s, 8)
+    assert s.locked and s.locked["f"] == 162_400_000
+
+
+def test_adjacent_stations_of_similar_strength_are_both_heard():
+    # The spill rule must not hide a real station 12.5 kHz from another.
+    tx = [(150_000_000, "NFM", 1.0, 0.0, 0.0, 0.3),
+          (150_012_500, "NFM", 1.0, 0.0, 0.0, 0.2)]
+    s = Scanner(SimRadio(tx=tx), enabled={"vhf_high"})
+    s.command("hold", mode="timed", s=2)
+    assert {l["f"] for l in lock_events(s, 12)} == {150_000_000, 150_012_500}
+
+
+def test_typed_frequency_takes_its_owner():
+    from scanner import band_for
+    assert band_for(162_400_000)["id"] == "noaa"
+    assert band_for(151_820_000)["id"] == "murs"
+    assert band_for(151_812_500)["id"] == "vhf_high"
+    assert band_for(151_830_000)["id"] == "vhf_high"     # between MURS channels
+    assert band_for(27_385_000)["id"] == "cb_ssb"
 
 
 def test_locks_plays_and_releases():
@@ -242,7 +290,7 @@ def test_tune_finds_group_and_mode():
     assert s.locked["band"]["mode"] == "AM" and s.locked["f"] == 121_900_000
     s.command("tune", mhz=162.55)
     lock_events(s, 3)
-    assert s.locked["band"]["id"] == "noaa"              # narrowest band wins
+    assert s.locked["band"]["id"] == "noaa"              # the owner of the channel
     lock_events(s, 30)
     assert s.locked["f"] == 162_550_000                  # direct tuning stays put
     s.command("tune", mhz=200.0)
@@ -360,6 +408,69 @@ def test_cb_sideband_plays_in_lsb():
     f, _ = tone_peak_hz(np.concatenate(audio))
     assert abs(f - 1000) < 10
     # The same channel with only CB checked is AM.
-    from bands import BY_ID, channel_map
-    assert channel_map({"cb"})[27_385_000]["mode"] == "AM"
+    from bands import channel_map
+    assert 27_385_000 not in channel_map({"cb"})          # no AM on 36-40
     assert channel_map({"cb", "cb_ssb"})[27_385_000]["mode"] == "LSB"
+
+
+# -- noise squelch, P25 detection, skip-list toggle ---------------------------
+
+def test_noise_is_released_before_it_is_heard():
+    tx = [(146_520_000, "NOISE", 1.0, 0.0, 0.0, 0.05)]
+    audio = []
+    s = Scanner(SimRadio(tx=tx), on_audio=audio.append, enabled={"2m"})
+    logs = lock_events(s, 6)
+    assert logs and all(l["why"] == "no FM quieting (noise or digital)" for l in logs)
+    assert len(logs) == 1                                 # then skipped for a minute
+    assert not any(np.any(a) for a in audio)              # not one block of static played
+    # With the noise squelch off, it plays like any signal.
+    audio = []
+    s = Scanner(SimRadio(tx=tx), on_audio=audio.append, enabled={"2m"})
+    s.command("noise_squelch", on=False)
+    lock_events(s, 4)
+    assert s.locked and s.locked["f"] == 146_520_000 and any(np.any(a) for a in audio)
+
+
+def test_p25_is_released_and_skipped():
+    tx = [(154_000_000, "P25", 1.0, 0.0, 0.0, 0.05)]
+    s = Scanner(SimRadio(tx=tx), enabled={"vhf_high"})
+    logs = lock_events(s, 8)
+    assert [l["why"] for l in logs] == ["P25 digital"]
+    assert s.is_locked_out(154_000_000)                   # skipped, for 10 minutes
+    s = Scanner(SimRadio(tx=tx), enabled={"vhf_high"})
+    s.command("p25_skip", on=False)
+    lock_events(s, 4)
+    assert s.locked and s.locked["f"] == 154_000_000
+
+
+def test_voice_waits_half_a_second_then_plays_in_full():
+    # A real signal is checked first: its audio arrives late, none of it lost.
+    tx = [(146_940_000, "NFM", 1.0, 0.0, 0.0, 0.05)]
+    audio = []
+    s = Scanner(SimRadio(tx=tx), on_audio=audio.append, enabled={"2m"})
+    lock_events(s, 3)
+    assert s.locked and s.locked["admitted"]
+    f, _ = tone_peak_hz(np.concatenate(audio))
+    assert abs(f - 600) < 10
+
+
+def test_typed_frequency_is_never_checked():
+    tx = [(146_520_000, "NOISE", 1.0, 0.0, 0.0, 0.05)]
+    s = Scanner(SimRadio(tx=tx), enabled={"2m"})
+    s.command("pause", on=True)
+    s.command("tune", mhz=146.52)
+    lock_events(s, 3)
+    assert s.locked and s.locked["f"] == 146_520_000 and s.locked["q"] is None
+
+
+def test_skip_list_can_be_ignored():
+    tx = [(146_940_000, "NFM", 1.0, 0.0, 0.0, 0.05)]
+    s = Scanner(SimRadio(tx=tx), enabled={"2m"})
+    s.command("lockout_add", mhz=146.94)
+    assert lock_events(s, 4) == [] and s.locked is None
+    s.command("use_skips", on=False)
+    lock_events(s, s.clock + 3)                           # lock_events runs to an absolute time
+    assert s.locked and s.locked["f"] == 146_940_000
+    s.command("use_skips", on=True)
+    s.step()
+    assert s.is_locked_out(146_940_000)
