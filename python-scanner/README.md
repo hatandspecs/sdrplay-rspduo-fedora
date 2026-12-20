@@ -94,16 +94,24 @@ frequency.
 
   | Setting | Behavior |
   |---|---|
-  | Play s seconds | Listen for s seconds, then continue |
+  | Play s seconds (default) | Listen for s seconds, then continue |
   | Hold until Skip | Stay until Skip or a transport button |
-  | Until the signal stops (default) | Stay until the signal drops for the hang time |
-  | Until it stops or s seconds | Whichever comes first |
+  | Until the signal stops | Stay until the signal has been gone for the hang time |
+  | Until it stops or s seconds | Whichever comes first: a cap on the one above |
 
-  Changes apply at once, including to the channel being held.
+  s is set with the Seconds slider, 1 to 120. Changes apply at once,
+  including to the channel being held. "Until the signal stops" with a
+  hang of s seconds is the stop-and-wait-s-seconds behavior; the last
+  mode caps it, so a long transmission or a broadcast station cannot
+  keep the scan.
+
+  Every setting here, the checked groups, the per-group squelch
+  overrides and the page's volume and tuning step are saved as they are
+  changed and restored on the next start (see "Saved state").
 
 **Right panel, as tabs.**
 
-- **Bands to scan.** A tree: HF, VHF and UHF, each with its groups
+- **Bands to scan.** A tree: Broadcast, HF, VHF and UHF, each with its groups
   under it. Check the groups to sweep. A category's own box checks or
   unchecks every group under it; it shows a dash when only some are
   checked, and clicking it then checks them all. Click a category's row
@@ -128,20 +136,26 @@ frequency.
   Heard by entry, the skip list by frequency, keeping notes already
   made here. Unreadable entries are skipped and the page says how many
   were taken.
-- **Info.** What the controls and settings do.
+- **Info.** A quick start, then what each control does in use, then how the scanner works underneath, in plain terms.
 
 ## Groups
 
-US allocations, in band order, under the category the middle of each
-range falls in: HF below 30 MHz (AM broadcast, strictly medium wave,
-is filed there too), VHF to 300 MHz, UHF above. Mode is what the
-scanner demodulates.
+US allocations, in band order. AM and FM broadcast have a category of
+their own, Broadcast; every other group goes under the category the
+middle of its range falls in: HF below 30 MHz, VHF to 300 MHz, UHF
+above. Mode is what the scanner demodulates.
+
+**Broadcast**
+
+| Group | MHz | Mode | Spacing (kHz) | Tuner | Checked by default |
+|---|---|---|---|---|---|
+| AM broadcast | 0.53–1.7 | AM | 10 | 1 | no |
+| FM broadcast | 88.1–107.9 | WFM | 200 | 2 | no |
 
 **HF**
 
 | Group | MHz | Mode | Spacing (kHz) | Tuner | Checked by default |
 |---|---|---|---|---|---|
-| AM broadcast | 0.53–1.7 | AM | 10 | 1 | no |
 | 160 m CW and data | 1.8–1.84 | USB | 2 | 1 | no |
 | 160 m phone | 1.842–1.999 | LSB | 1 | 1 | no |
 | 80 m CW and data | 3.5–3.598 | USB | 2 | 1 | no |
@@ -175,7 +189,6 @@ scanner demodulates.
 | 6 m CW and data | 50–50.098 | USB | 2 | 2 | no |
 | 6 m SSB | 50.1–50.3 | USB | 1 | 2 | no |
 | 6 m FM | 51–54 | NFM | 20 | 2 | no |
-| FM broadcast | 88.1–107.9 | WFM | 200 | 2 | no |
 | Civil airband | 118–137 | AM | 25 | 2 | yes |
 | 2 m amateur | 144–148 | NFM | 5 | 2 | yes |
 | 2 m CW and data | 144–144.098 | USB | 2 | 2 | no |
@@ -280,7 +293,7 @@ group and field at fault. Frequencies are in MHz.
 |---|---|
 | `antennas` | Names for the radio's antenna inputs, e.g. `"hf": "Tuner 1 50 ohm"`. The RSPduo's are `Tuner 1 50 ohm`, `Tuner 2 50 ohm` and `Tuner 1 Hi-Z`. Moving every HF group to another input is one edit here |
 | `default_antenna` | The `antennas` name for a frequency outside every group |
-| `categories` | The tree's top level, in order: `id`, `name`, and `below_mhz` (a group goes in the first category whose `below_mhz` is above the middle of its range; the last category needs none) |
+| `categories` | The tree's top level, in order: `id`, `name`, and optionally `below_mhz`. A group with a `category` field goes there; any other goes in the first category whose `below_mhz` is above the middle of its range. A category without `below_mhz` (Broadcast) holds only groups that name it |
 | `skip` | Default skip-list entries, `{"mhz": ..., "why": "..."}`, used until the page saves a skip list of its own. The RSPduo's 24 MHz clock harmonics are added to these by the code |
 | `groups` | One entry per group, below |
 
@@ -294,6 +307,7 @@ Each group:
 | `mode` | yes | `NFM`, `AM`, `WFM`, `LSB` or `USB` |
 | `step_khz` or `channels` | one of them | A grid from `lo` to `hi` every `step_khz`, or a list of channel frequencies |
 | `antenna` | no | An `antennas` name; `default_antenna` if left out |
+| `category` | no | A `categories` id, overriding the frequency rule (AM and FM broadcast use `broadcast`) |
 | `default` | no | `true` to check the group on a first run |
 | `who`, `notes` | no | The text in the Bands tab |
 | `owns_range` | no | For a channel-list group inside another: take the whole range from it, not only its channels (NOAA in VHF high) |
@@ -302,8 +316,9 @@ Each group:
 Nesting needs no field: a group whose range lies inside a wider one's
 takes its channels from it, as described under Groups. The plan is read
 once, so restart the server after editing it. The skip list and Heard
-list carry over and are sorted into the new groups; the checked groups
-start from each group's `default`, as on every start.
+list carry over and are sorted into the new groups. The saved checked
+groups carry over too, less any id the new plan no longer has; to start
+from each group's `default` instead, delete `scanner_settings.json`.
 
 ## How it works
 
@@ -488,7 +503,7 @@ be heard through the 2-12 MHz filter. `FILTER_EDGES_HZ` in
 | File | Holds | Default |
 |---|---|---|
 | `scanner_lockouts.json` | The skip list | Clock harmonics on channels, 144.3842 MHz (a steady local carrier) and 144.390 MHz APRS, used until the file exists |
-| `scanner_settings.json` | Per-group squelch overrides, and the three toggles | No overrides; toggles on |
+| `scanner_settings.json` | Everything on the controls panel and Bands tab, written as it changes: checked groups, squelch, per-group overrides, hang, the three toggles, *When a signal is found* and s, the page's volume, tuning step and *Show checked out*, and the experimental switches | Each group's `default`; squelch 10, hang 2 s, toggles on, Play s seconds. A damaged file means defaults. Never saved: Play/Stop, Hold, scan direction; every start is radio off, scanning upward once Play is pressed |
 | `scanner_heard.json` | The Heard list, with notes | Empty |
 
 All are gitignored. `--source sim` writes none of them.

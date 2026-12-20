@@ -374,8 +374,13 @@ class SoapyRadio:
 
     def overflows(self):
         """Samples dropped: by the driver, or by the queue while listening."""
+        return sum(self.drop_counts())
+
+    def drop_counts(self):
+        """(driver overflows, queue drops). The driver's mean the host or USB
+        did not keep up; the queue's mean the scanner loop stalled 0.5 s."""
         import soapy_env
-        return soapy_env.overflows() + self.sw_drops
+        return soapy_env.overflows(), self.sw_drops
 
     def recover(self):
         """Restart the stream after an error; settings stay as they were."""
@@ -564,20 +569,32 @@ class Scanner:
         self.on_status = on_status or (lambda m: None)
         self.on_audio = on_audio or (lambda a: None)
         self.on_log = on_log or (lambda m: None)
-        self.enabled = set(enabled if enabled is not None else
-                           [b for b, v in BY_ID.items() if v["default"]])
         self.tap = tap                      # experimental classifier/recorder, or None
         self.holds = 0
-        self.squelch_db = 10.0              # default; bands may set their own
+        # Every setting the page makes is saved as it is made and read back
+        # here, so a new session starts where the last one left off. The
+        # values below are for a first run. An explicit `enabled` (the
+        # tests) wins over the saved groups.
         self.settings_path = settings_path
         saved = self._load_settings()
-        self.band_sq = saved.get("band_squelch", {})
-        self.noise_sq = saved.get("noise_squelch", True)
-        self.p25_skip = saved.get("p25_skip", True)
-        self.use_skips = saved.get("use_skips", True)
-        self.hang_s = 2.0
-        self.hold = "until_quiet"
-        self.hold_s = 10.0
+        num = lambda k, d, lo, hi: min(hi, max(lo, float(saved.get(k, d))))
+        self.enabled = set(enabled if enabled is not None else
+                           [i for i in saved.get("enabled", []) if i in BY_ID]
+                           if "enabled" in saved else
+                           [b for b, v in BY_ID.items() if v["default"]])
+        self.squelch_db = num("squelch", 10.0, 0, 60)   # bands may set their own
+        self.band_sq = {k: v for k, v in saved.get("band_squelch", {}).items() if k in BY_ID}
+        self.noise_sq = bool(saved.get("noise_squelch", True))
+        self.p25_skip = bool(saved.get("p25_skip", True))
+        self.use_skips = bool(saved.get("use_skips", True))
+        self.hang_s = num("hang", 2.0, 0, 30)
+        self.hold = saved.get("hold") if saved.get("hold") in HOLD_MODES else "timed"
+        self.hold_s = num("hold_s", 10.0, 1, 600)
+        self.page = saved.get("page", {}) if isinstance(saved.get("page"), dict) else {}
+        if self.tap and isinstance(saved.get("experimental"), dict):
+            x = saved["experimental"]
+            self.tap.command("want", {"classes": x.get("want", [])})
+            self.tap.command("record", {"on": x.get("recording", False)})
         self.paused = False                 # "Hold": no scanning; a lock stays put
         self.powered = powered              # Play / Stop: the radio streams or not
         self.lockout_path = lockout_path
@@ -600,6 +617,8 @@ class Scanner:
         self.locked = None                  # dict while locked
         self.center = None                  # where the tuner is
         self.last_window = None
+        # Not saved, nor are power, Hold or a seek: every start is radio off,
+        # scanning upward once Play is pressed.
         self.direction = 1                  # +1 scans up, -1 down
         self.seek = False                   # True: stop at the next signal and stay
         self.look = None                    # a seek's look into a DC-mask blind spot
@@ -677,15 +696,27 @@ class Scanner:
 
     def _load_settings(self):
         if self.settings_path and os.path.exists(self.settings_path):
-            with open(self.settings_path) as fh:
-                return json.load(fh)
+            try:
+                with open(self.settings_path) as fh:
+                    d = json.load(fh)
+                return d if isinstance(d, dict) else {}
+            except (OSError, ValueError):
+                return {}                   # a damaged file: start from defaults
         return {}
 
     def _save_settings(self):
         if self.settings_path:
-            with open(self.settings_path, "w") as fh:
-                json.dump(dict(band_squelch=self.band_sq, noise_squelch=self.noise_sq,
-                               p25_skip=self.p25_skip, use_skips=self.use_skips), fh, indent=1)
+            d = dict(enabled=sorted(self.enabled), squelch=self.squelch_db, hang=self.hang_s,
+                     hold=self.hold, hold_s=self.hold_s,
+                     band_squelch=self.band_sq, noise_squelch=self.noise_sq,
+                     p25_skip=self.p25_skip, use_skips=self.use_skips, page=self.page)
+            if self.tap:
+                x = self.tap.state()
+                d["experimental"] = dict(want=x["want"], recording=x["recording"])
+            tmp = self.settings_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(d, fh, indent=1)
+            os.replace(tmp, self.settings_path)
 
     def squelch_for(self, band):
         """The band's own squelch if it has one, else the default."""
@@ -711,12 +742,27 @@ class Scanner:
     def command(self, name, **kw):
         self.cmds.put((name, kw))
 
+    # Commands that change a saved setting.
+    SAVED = ("bands", "squelch", "band_squelch", "hang", "noise_squelch", "p25_skip",
+             "use_skips", "hold", "page", "want", "record")
+
     def _apply(self, name, kw):
+        self._apply_one(name, kw)
+        if name in self.SAVED:
+            self._save_settings()
+
+    def _apply_one(self, name, kw):
         if name == "bands":
             self.enabled = set(i for i in kw["ids"] if i in BY_ID)
             self._replan()
         elif name == "squelch":
-            self.squelch_db = float(kw["db"])
+            self.squelch_db = min(60.0, max(0.0, float(kw["db"])))
+        elif name == "page":
+            # The page's own preferences (volume, tuning step, ...), kept
+            # with the rest so they survive a new browser or a cleared cache.
+            prefs = kw.get("prefs")
+            if isinstance(prefs, dict) and len(json.dumps(prefs)) < 4000:
+                self.page.update(prefs)
         elif name == "band_squelch":
             bid = kw.get("id")
             if bid in BY_ID:
@@ -724,13 +770,11 @@ class Scanner:
                     self.band_sq.pop(bid, None)          # back to the default
                 else:
                     self.band_sq[bid] = min(60.0, max(0.0, float(kw["db"])))
-                self._save_settings()
         elif name == "hang":
-            self.hang_s = float(kw["s"])
+            self.hang_s = min(30.0, max(0.0, float(kw["s"])))
         elif name in ("noise_squelch", "p25_skip", "use_skips"):
             setattr(self, {"noise_squelch": "noise_sq", "p25_skip": "p25_skip",
                            "use_skips": "use_skips"}[name], bool(kw["on"]))
-            self._save_settings()
         elif name == "hold":
             if kw.get("mode") in HOLD_MODES:
                 self.hold = kw["mode"]
@@ -834,7 +878,8 @@ class Scanner:
                     noise_squelch=self.noise_sq, p25_skip=self.p25_skip, use_skips=self.use_skips,
                     hold_modes=HOLD_MODES, paused=self.paused, powered=self.powered,
                     direction=self.direction, seek=self.seek, lockouts=self.lockouts,
-                    windows=len(self.windows), added=self.added, radio=self.radio.name)
+                    windows=len(self.windows), added=self.added, radio=self.radio.name,
+                    page=self.page)
         if self.tap:                            # only with --experimental-classify
             st["experimental"] = self.tap.state()
         return st
@@ -884,21 +929,32 @@ class Scanner:
         # Drops since the last read, whenever they happened. A pause of more
         # than a second between reads is the radio off or held with nothing
         # playing; drops then are not gaps in anything.
-        total = self.radio.overflows() if hasattr(self.radio, "overflows") else 0
+        if hasattr(self.radio, "drop_counts"):
+            parts = self.radio.drop_counts()
+        else:
+            parts = (self.radio.overflows() if hasattr(self.radio, "overflows") else 0, 0)
         now = time.monotonic()
-        dropped = total - getattr(self, "_ovf_seen", total)
-        if now - getattr(self, "_read_at", now) > 1.0:
-            dropped = 0
-        self._ovf_seen, self._read_at = total, now
-        if dropped:
+        seen = getattr(self, "_ovf_seen", parts)
+        drv, que = parts[0] - seen[0], parts[1] - seen[1]
+        gap = now - getattr(self, "_read_at", now)        # the loop's time away
+        if gap > 1.0:
+            drv = que = 0
+        elif self.locked:
+            self._worst_gap = max(getattr(self, "_worst_gap", 0.0), gap)
+        self._ovf_seen, self._read_at = parts, now
+        if drv or que:
             # While sweeping a drop only costs a stale look at one position;
-            # while listening it is a gap in the audio, so say so.
+            # while listening it is a gap in the audio, so say so, and say
+            # whose: the driver (host or USB) or the queue (this loop stalled).
             if self.locked:
-                self.ovf_listen += dropped
-                print(f"radio: {dropped} overflow(s) while listening on "
-                      f"{self.locked['f'] / 1e6:.4f} MHz (audio gap)", flush=True)
+                self.ovf_listen += drv + que
+                print(f"radio: audio gap on {self.locked['f'] / 1e6:.4f} MHz: "
+                      f"{drv} driver overflow(s), {que} queue drop(s); "
+                      f"longest pause between reads {self._worst_gap * 1e3:.0f} ms",
+                      flush=True)
+                self._worst_gap = 0.0
             else:
-                self.ovf_sweep += dropped
+                self.ovf_sweep += drv + que
         return x
 
     def _skip(self, n):

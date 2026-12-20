@@ -64,12 +64,13 @@ def load_plan(path=PLAN_PATH):
     ants = plan.get("antennas", {})
     if not isinstance(ants, dict) or not ants:
         raise PlanError(f"{where}: \"antennas\" must map names to antenna inputs")
-    cats = plan.get("categories") or [{"id": "all", "name": "All"}]
+    cats = plan.get("categories") or [{"id": "all", "name": "All", "below_mhz": 1e9}]
     for i, c in enumerate(cats):
         if not c.get("id") or not c.get("name"):
             raise PlanError(f"{where}: category {i + 1} needs an id and a name")
-        if i < len(cats) - 1 and not isinstance(c.get("below_mhz"), (int, float)):
-            raise PlanError(f"{where}: category {c['id']} needs below_mhz (only the last may omit it)")
+        if "below_mhz" in c and not isinstance(c["below_mhz"], (int, float)):
+            raise PlanError(f"{where}: category {c['id']}: below_mhz must be a number")
+    cat_ids = {c["id"] for c in cats}
     default_ant = ants.get(plan.get("default_antenna"), next(iter(ants.values())))
     groups, seen = [], set()
     for i, g in enumerate(plan.get("groups") or []):
@@ -88,6 +89,11 @@ def load_plan(path=PLAN_PATH):
             raise PlanError(f"{gw}: give either step_khz or channels, not both")
         if g.get("channels") and not all(g["lo"] - 1e-9 <= f <= g["hi"] + 1e-9 for f in g["channels"]):
             raise PlanError(f"{gw}: a channel lies outside lo to hi")
+        if "category" in g and g["category"] not in cat_ids:
+            raise PlanError(f"{gw}: category \"{g['category']}\" is not in \"categories\"")
+        if "category" not in g and not any(
+                "below_mhz" in c and (g["lo"] + g["hi"]) / 2 < c["below_mhz"] for c in cats):
+            raise PlanError(f"{gw}: no category's below_mhz is above it; add one or name a category")
         if g.get("antenna", plan.get("default_antenna")) not in ants:
             raise PlanError(f"{gw}: antenna \"{g.get('antenna')}\" is not in \"antennas\"")
         b = dict(g)
@@ -105,8 +111,7 @@ def load_plan(path=PLAN_PATH):
     groups.sort(key=lambda b: (b["lo"], -b["hi"]))        # the page's trees follow this order
     skip = [dict(mhz=float(s["mhz"]), why=str(s.get("why", "From the band plan")))
             for s in plan.get("skip", [])]
-    return groups, [(c["id"], c["name"], c.get("below_mhz", float("inf"))) for c in cats], \
-        default_ant, skip
+    return groups, [(c["id"], c["name"], c.get("below_mhz")) for c in cats], default_ant, skip
 
 
 BANDS, CATEGORIES, DEFAULT_ANTENNA, PLAN_SKIPS = load_plan()
@@ -114,9 +119,12 @@ BY_ID = {b["id"]: b for b in BANDS}
 
 
 def category(b):
-    """The category id of a group, by the middle of its range."""
+    """The category id of a group: the one it names, else the first whose
+    below_mhz is above the middle of its range."""
+    if b.get("category"):
+        return b["category"]
     mid = (b["lo"] + b["hi"]) / 2
-    return next(c for c, _, top in CATEGORIES if mid < top)
+    return next(c for c, _, top in CATEGORIES if top is not None and mid < top)
 
 
 def band_channels(band):

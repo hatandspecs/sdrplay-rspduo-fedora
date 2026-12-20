@@ -8,6 +8,10 @@
   "default_antenna": "vhf_uhf",
   "categories": [
     {
+      "id": "broadcast",
+      "name": "Broadcast"
+    },
+    {
       "id": "hf",
       "name": "HF",
       "below_mhz": 30
@@ -19,7 +23,8 @@
     },
     {
       "id": "uhf",
-      "name": "UHF"
+      "name": "UHF",
+      "below_mhz": 3000
     }
   ],
   "skip": [
@@ -43,7 +48,8 @@
       "antenna": "hf",
       "default": false,
       "who": "Commercial and public AM radio: news, talk, sports, religious and foreign-language stations. Ground wave by day; at night the signal also bounces off the ionosphere and stations from hundreds of miles away come in.",
-      "notes": "Stations never stop; use \"Play for s seconds\" to tour the dial. On the HF antenna. The scanner's AM filter is voice width, so music sounds thin."
+      "notes": "Stations never stop; use \"Play s seconds\" to tour the dial. On the HF antenna (tuner 1). The scanner's AM filter is voice width, so music sounds thin.",
+      "category": "broadcast"
     },
     {
       "id": "160m_cw",
@@ -394,7 +400,8 @@
       "antenna": "vhf_uhf",
       "default": false,
       "who": "Commercial and public FM radio. Channels sit every 200 kHz on odd tenths (88.1, 88.3, ...); 88 to 92 MHz is reserved for noncommercial stations such as NPR affiliates and college radio.",
-      "notes": "Stations never stop; use \"Play for s seconds\" to tour the dial. Played in mono, wideband FM."
+      "notes": "Stations never stop; use \"Play s seconds\" to tour the dial. Played in mono, wideband FM.",
+      "category": "broadcast"
     },
     {
       "id": "air",
@@ -503,7 +510,7 @@
       "antenna": "vhf_uhf",
       "default": false,
       "who": "National Weather Service forecasts and warnings, a synthesized voice on one of seven channels.",
-      "notes": "Continuous; use \"Play for s seconds\" or tune straight to a channel. Off by default."
+      "notes": "Continuous; use \"Play s seconds\" or tune straight to a channel. Off by default."
     },
     {
       "id": "125cm",

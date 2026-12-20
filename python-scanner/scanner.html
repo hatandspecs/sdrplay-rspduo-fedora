@@ -79,7 +79,10 @@
   .small { color:var(--dim); font-size:12px; }
   #log td, #lockouts td { font-variant-numeric:tabular-nums; }
   .guide { color:var(--dim); font-size:12.5px; margin:8px 0 0; }
-  .info p { max-width:75ch; margin:0 0 12px; }
+  .info p, .info ol, .info ul { max-width:75ch; margin:0 0 12px; }
+  .info li { margin:0 0 6px; }
+  .info h3 { font-size:15px; margin:18px 0 8px; color:var(--accent); }
+  .info h3:first-child { margin-top:4px; }
   .setrow { display:grid; grid-template-columns: 8.5em 1fr 4.5em; align-items:center; gap:8px; margin:6px 0; color:var(--dim); }
   .setrow input[type=range] { width:100%; }
   .setlabel { color:var(--dim); margin:12px 0 6px; }
@@ -132,7 +135,7 @@
       <h2 style="margin-top:16px">Settings</h2>
       <div class="setrow"><span>Volume</span><input id="vol" type="range" min="0" max="2" step="0.05" value="1"><span class="num" id="volv"> 100%</span></div>
       <div class="setrow"><span>Master squelch</span><input id="sq" type="range" min="0" max="40" step="1"><span class="num" id="sqv"></span></div>
-      <div class="setrow"><span>Hang</span><input id="hang" type="range" min="0.5" max="8" step="0.5"><span class="num" id="hangv"></span></div>
+      <div class="setrow" title="How long to wait after a signal stops before moving on, for the reply"><span>Hang</span><input id="hang" type="range" min="0.5" max="8" step="0.5"><span class="num" id="hangv"></span></div>
       <div class="setlabel">Skip list and signal checks</div>
       <div class="seg">
         <button id="useskips" title="On: never stop on a frequency in the Skip list tab. Off: ignore the list (timed skips still apply)">Use skip list</button>
@@ -143,7 +146,7 @@
       <div class="seg seg3" id="tstep"></div>
       <div class="setlabel">When a signal is found</div>
       <div class="seg" id="hold"></div>
-      <div class="setrow"><span><i>s</i> =</span><input id="holds" type="number" min="1" max="600" step="1" style="width:5em"><span>seconds</span></div>
+      <div class="setrow" title="The s in the choices above"><span>Seconds, <i>s</i></span><input id="holds" type="range" min="1" max="120" step="1"><span class="num" id="holdsv"></span></div>
     </div>
   </section>
 </div>
@@ -181,41 +184,112 @@
       <table id="lockouts"><tbody></tbody></table>
     </div>
     <div id="tab-info" class="tabpane info" hidden>
-      <p><b>Reading the controls.</b> &#9654; Play turns the radio on and starts the audio;
-        &#9632; Stop turns it off. Hold stops the scan and holds the frequency playing now;
-        press it again, or any scan button, to carry on. The space bar does the same, except
-        while typing in a box or the frequency. The frequency reads MHz.kHz.Hz. Click
-        it once to select it all and type a frequency in MHz (146.52, then Enter). Click again
-        to select the block of three digits under the pointer, and a third time for a single
-        digit; typed digits then overwrite from there, &larr; and &rarr; move, Enter tunes,
-        Esc cancels. &uarr; and &darr;, or the mouse wheel over the frequency, step by the
-        <i>Tuning step</i>; with a single digit selected they step that digit instead. Auto
-        uses the channel spacing of the group the frequency is in: 5 kHz on 2 m, 12.5 kHz on
-        VHF high band and 70 cm, 25 kHz on airband, 200 kHz on FM broadcast. A tuned frequency
-        plays in the group and mode it belongs to, checked or not, and holds until another
-        control is pressed. &#9664; and &#9654; find the next signal down or up and hold it.
-        &#9664;&#9664; and &#9654;&#9654; scan in that direction and keep going, stopping on
-        signals by the <i>When a signal is found</i> setting. Scans start from the frequency
-        shown.</p>
-      <p><b>Reading the settings.</b> <i>Play s seconds</i> tours busy or always-on bands,
-        such as broadcast. <i>Hold until Skip</i> holds the channel, through silences, until
-        Skip. <i>Until the signal stops</i> is the usual scanner behavior: it moves on once the
-        signal has been gone for the Hang time. <i>Until it stops or s seconds</i> adds a time
-        limit to that. A change applies at once, to the signal playing now. Each group uses the
-        master squelch unless <i>Override master squelch</i> is checked for it on the Bands
-        tab.
-        After a time limit, the channel waits out at least one full sweep before the scanner can
-        stop there again. In the two "until the signal stops" settings, a strong carrier with no
-        audio for 10 s is skipped for 60 s.</p>
-      <p><b>Skip list and signal checks.</b> <i>Use skip list</i> off ignores every entry on
-        the Skip list tab, the clock harmonics included; timed skips still apply. The two
-        checks work on narrow FM channels the scanner finds, never on one typed or stepped
-        to. Each such channel is listened to for half a second before its audio plays
-        ("checking the signal"). <i>Noise squelch</i> releases a channel that does not quiet
-        the way a real FM signal does, which is static, a signal too weak to hear, or
-        digital traffic, and leaves it for 60 s; later in a transmission it mutes the noise
-        and the hang time ends the stop. <i>Skip P25 digital</i> releases P25 channels, the
-        steady buzz of public-safety control channels, and leaves them for 10 minutes.</p>
+      <h3>Quick start</h3>
+      <ol>
+        <li>On <b>Bands to scan</b>, check the groups to listen to. The arrow beside HF, VHF,
+          UHF or Broadcast opens the list; the box beside it checks or unchecks the whole
+          category.</li>
+        <li>Press <b>&#9654; Play</b>. The radio comes on and the scan starts upward.</li>
+        <li>When something is found it plays, then the scan carries on. <b>Hold</b> (or the
+          space bar) keeps the one playing; press it again to move on.</li>
+        <li>Something not worth hearing? <b>Skip for 60 s</b> passes over it for now; <b>Add
+          to skip list</b> never stops there again.</li>
+        <li>To go straight to a frequency, click the large frequency display, type it in MHz
+          (146.52) and press Enter.</li>
+      </ol>
+      <p>Everything set here is saved as it is changed, and the next session starts the
+        same way.</p>
+
+      <h3>Using the scanner</h3>
+      <p><b>The buttons.</b> &#9654; Play turns the radio on and &#9632; Stop turns it off.
+        &#9654;&#9654; and &#9664;&#9664; scan up or down and keep going, stopping on each
+        signal for as long as <i>When a signal is found</i> says. &#9654; and &#9664; find the
+        next signal up or down and stay there. A scan starts from the frequency shown.
+        Hold stops the scan
+        and keeps the channel playing now, through any silence; pressing it again, or any scan
+        button, carries on.</p>
+      <p><b>The frequency display</b> reads MHz.kHz.Hz. One click selects the whole number:
+        type a frequency in MHz and press Enter. A second click selects the block of three
+        digits under the pointer, a third a single digit; typed digits overwrite from there,
+        &larr; and &rarr; move, Enter tunes and Esc cancels. &uarr; and &darr;, or the mouse
+        wheel over the display, step by the <i>Tuning step</i>, or by the selected digit. Auto
+        follows the channel spacing of the group the frequency is in (5 kHz on 2 m, 12.5 kHz
+        on VHF high band, 25 kHz on airband, 1 kHz on HF phone). A frequency tuned by hand plays
+        in the mode of the group it belongs to, checked or not, and stays until another button
+        is pressed.</p>
+      <p><b>When a signal is found.</b></p>
+      <ul>
+        <li><i>Play s seconds</i> (the first-run choice): listen for s seconds, whether the
+          signal continues or not, then move on. Good for touring busy bands and broadcast
+          stations, which never stop.</li>
+        <li><i>Hold until Skip</i>: stay until a button is pressed.</li>
+        <li><i>Until the signal stops</i>: the classic scanner. Stay while the signal is there,
+          and for the <i>Hang</i> time after it stops, so the reply in a conversation is
+          heard too.</li>
+        <li><i>Until it stops or s seconds</i>: the same, but never longer than s seconds, so one
+          long transmission cannot hold the scan.</li>
+      </ul>
+      <p>A change applies at once, to the signal playing now. After a stop that ran out of time,
+        the channel waits at least one full sweep before the scanner can stop there again. A
+        signal that never changes (a carrier with nothing on it) is passed over after 10 s and
+        left for a minute.</p>
+      <p><b>Squelch</b> is how strong a signal must be to stop the scan, in dB above the noise.
+        Higher means fewer, stronger stops; lower catches weak stations and more noise. Ten is a
+        good start. A group can have its own level: check <i>Override master squelch</i> on its
+        row. <b>Hang</b> is the wait after a signal stops before moving on.</p>
+      <p><b>The tabs.</b> <i>Bands to scan</i> is the group list as a tree; <i>Positions
+        added</i> is how much a group lengthens each sweep. <i>Heard</i> keeps every stop,
+        filed by category and group, newest first: click a frequency to write a note.
+        <i>Skip list</i> holds the frequencies never stopped on: click the description to
+        edit it. Both have Export and Import, to save a list to a file or merge one in.
+        Expand all and Collapse all open or close every branch.</p>
+      <p><b>Skip list and signal checks.</b> <i>Use skip list</i> off ignores the whole list
+        for now, without deleting it. <i>Noise squelch</i> and <i>Skip P25 digital</i> check
+        each narrow FM signal the scan finds for half a second before it plays ("checking the
+        signal"), and pass over static and digital traffic. Neither ever applies to a
+        frequency tuned by hand.</p>
+      <p><b>Keys.</b> Space: Hold. A digit: start typing a frequency. &uarr; &darr;: step the
+        frequency. None of these act while typing in a box.</p>
+
+      <h3>How it works</h3>
+      <p><b>Listening to 8 MHz at once.</b> The RSPduo is a software-defined radio: it turns a
+        slice of the radio spectrum 8 MHz wide into a stream of numbers, 8 million pairs a
+        second, and this program does the rest. A scan steps the radio across the checked
+        groups one 8 MHz slice at a time, about 17 slices for the default groups, and the whole
+        sweep takes under a second.</p>
+      <p><b>Finding a signal.</b> For each slice the program measures how much energy sits at
+        every channel, the way a graphic equalizer shows bass and treble, in steps about 1 kHz
+        wide. The quietest channels in the slice stand for the background noise. A channel
+        that rises above that background by more than the squelch is a signal. When a strong
+        station also lights up the channels beside it, only the strongest one counts, so one
+        station gives one stop.</p>
+      <p><b>The blind spot.</b> Every radio of this kind has a small spike of its own at the
+        exact center of the slice. The program ignores channels near the center and, on the
+        next sweep, shifts the slices slightly so those channels are measured too. A seek
+        (&#9654; or &#9664;) looks there at once, so it never passes a signal over.</p>
+      <p><b>Modes.</b> Each group is listened to the way its users transmit. <i>FM</i> (narrow
+        FM: two-way radio, ham repeaters) carries the voice as tiny swings in frequency.
+        <i>AM</i> (aircraft, CB, AM broadcast) carries it as swings in strength around a steady
+        carrier; aircraft use it because two pilots talking at once are both heard.
+        <i>Sideband</i> (LSB and USB: ham HF, CB channels 36 to 40) is AM with the carrier and
+        one half removed, which puts all the power into the voice and carries far, but the
+        receiver must be tuned within a few hundred Hz or voices sound high or low.
+        <i>Wide FM</i> is broadcast radio. Ham CW (Morse) and data are played as sideband, so
+        Morse is a tone.</p>
+      <p><b>Telling AM from sideband.</b> Hams use both inside the AM windows of 75, 40 and
+        10 m. AM has a steady carrier with matching sound on both sides of it; sideband has no
+        carrier and sound on one side only. The program looks closely at the channel, about
+        120 Hz at a time, to tell them apart, and plays each in its own mode.</p>
+      <p><b>Noise squelch.</b> A real FM signal makes the receiver go quiet between words: the
+        signal pushes the hiss away. Static and signals too weak to understand do not. The
+        program listens for that hiss above the range of the voice and passes over a channel
+        that is all hiss.</p>
+      <p><b>P25.</b> Much public safety is now digital. P25 sounds like a harsh buzz on an FM
+        radio: four tones switching 4,800 times a second, at a perfectly steady level. The
+        program recognizes that pattern and leaves such channels alone for 10 minutes.</p>
+      <p><b>The radio's own signals.</b> The RSPduo's 24 MHz clock leaks out at its multiples
+        (120, 144, 432 MHz and more) as steady carriers that would hold the scan forever. They
+        are on the skip list from the start.</p>
     </div>
   </section>
 </div>
@@ -380,11 +454,15 @@ function drawLockouts() {
 function lockoutRow(lo) {
   {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${lo.mhz.toFixed(4)}</td><td class="notecell" title="Click to add a note"></td><td><button>Remove</button></td>`;
+    tr.innerHTML = `<td>${lo.mhz.toFixed(4)}</td><td class="notecell" title="Click to edit"></td><td><button>Remove</button></td>`;
     const td = tr.children[1];
-    drawNote(td, lo.note, lo.why);
-    td.onclick = () => editNote(td, lo.note || "", note => send({cmd: "lockout_note", mhz: lo.mhz, note}),
-                                () => drawNote(td, lo.note, lo.why));
+    // The text shown is the note, or the reason the entry was made until a
+    // note is written; the editor opens with that text. A note that
+    // differs from the reason keeps the reason beneath it.
+    const draw = () => drawNote(td, lo.note || lo.why, lo.note && lo.why && lo.note !== lo.why ? lo.why : "");
+    draw();
+    td.onclick = () => editNote(td, lo.note || lo.why || "",
+                                note => send({cmd: "lockout_note", mhz: lo.mhz, note}), draw);
     tr.querySelector("button").onclick = () => send({cmd: "unlockout", mhz: lo.mhz});
     return tr;
   }
@@ -448,7 +526,7 @@ function status(m) {
   // Settings follow the server (another page may change them), except a
   // control being used right now.
   if (m.hold) drawHold(null, m.hold);
-  if (m.hold_s != null && document.activeElement !== $("holds")) $("holds").value = m.hold_s;
+  if (m.hold_s != null && document.activeElement !== $("holds")) { $("holds").value = m.hold_s; showHoldS(m.hold_s); }
   if (m.squelch != null && document.activeElement !== $("sq")) { $("sq").value = m.squelch; showSq(m.squelch); }
   if (m.hang != null && document.activeElement !== $("hang")) { $("hang").value = m.hang; showHang(m.hang); }
   for (const [id, key] of [["useskips", "use_skips"], ["noisesq", "noise_squelch"], ["p25skip", "p25_skip"]])
@@ -583,8 +661,12 @@ $("vol").oninput = () => {
   if (gain) gain.gain.value = +$("vol").value;
   $("volv").textContent = `${Math.round(+$("vol").value * 100)}%`.padStart(4, "\u2007");
 };
+$("vol").onchange = () => savePage({volume: +$("vol").value});    // on release
 function showSq(v) { $("sqv").textContent = `${String(v).padStart(2, "\u2007")} dB`; }
 function showHang(v) { $("hangv").textContent = `${(+v).toFixed(1)} s`; }
+function showHoldS(v) { $("holdsv").textContent = `${String(Math.round(v)).padStart(3, "\u2007")} s`; }
+// The page's own preferences are saved by the server with the other settings.
+function savePage(prefs) { send({cmd: "page", prefs}); }
 // Settings apply as they move, not on release.
 $("sq").oninput = () => { showSq($("sq").value); send({cmd: "squelch", db: +$("sq").value}); };
 $("hang").oninput = () => { showHang($("hang").value); send({cmd: "hang", s: +$("hang").value}); };
@@ -645,7 +727,7 @@ function drawStep() {
   $("tstep").innerHTML = STEPS.map(([v, t]) => `<button data-v="${v}">${t}</button>`).join("");
   $("tstep").querySelectorAll("button").forEach(b => {
     b.classList.toggle("on", String(tstep) === b.dataset.v);
-    b.onclick = () => { tstep = b.dataset.v; localStorage.setItem("tstep", tstep); drawStep(); };
+    b.onclick = () => { tstep = b.dataset.v; localStorage.setItem("tstep", tstep); savePage({tstep}); drawStep(); };
   });
 }
 function stepHz(hz) {
@@ -792,7 +874,7 @@ $("heardexp").onclick = () => saveJson(`scanner-heard-${stamp()}.json`, "rspduo-
 $("heardimp").onclick = () => openJson(entries => send({cmd: "heard_import", entries}));
 $("skipexp").onclick = () => saveJson(`scanner-skip-list-${stamp()}.json`, "rspduo-scanner-skip-list", S.lockouts || []);
 $("skipimp").onclick = () => openJson(entries => send({cmd: "lockout_import", entries}));
-$("showrej").onchange = drawHeard;
+$("showrej").onchange = () => { savePage({showrej: $("showrej").checked}); drawHeard(); };
 for (const [tree, list, bandOf, redraw] of [
     ["heard", heardShown, h => h.band, () => drawHeard()],
     ["skip", () => S.lockouts || [], lo => lo.band, () => drawLockouts()],
@@ -823,7 +905,7 @@ function drawHold(modes, cur) {
   }
   $("hold").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === cur));
 }
-$("holds").oninput = () => { const v = +$("holds").value; if (v >= 1) send({cmd: "hold", s: v}); };
+$("holds").oninput = () => { const v = +$("holds").value; showHoldS(v); if (v >= 1) send({cmd: "hold", s: v}); };
 function addTyped() {
   const v = parseFloat($("addmhz").value);
   if (!(v >= 0.5 && v <= 1300)) { $("addmhz").focus(); return; }
@@ -848,7 +930,12 @@ function connect() {
       $("sq").value = m.squelch; showSq(m.squelch);
       $("hang").value = m.hang; showHang(m.hang);
       $("vol").oninput();
-      drawHold(m.hold_modes, m.hold); $("holds").value = m.hold_s;
+      drawHold(m.hold_modes, m.hold); $("holds").value = m.hold_s; showHoldS(m.hold_s);
+      const pg = m.page || {};
+      if (pg.volume != null) $("vol").value = pg.volume;
+      if (pg.tstep != null) { tstep = String(pg.tstep); localStorage.setItem("tstep", tstep); }
+      if (pg.showrej != null) $("showrej").checked = !!pg.showrej;
+      $("vol").oninput();
       if (m.experimental) buildExperimental(m.experimental);
       drawStep();
       $("conn").textContent = "connected to " + m.radio;

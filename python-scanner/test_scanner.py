@@ -112,6 +112,7 @@ def test_locks_plays_and_releases():
     tx = [(146_940_000, "NFM", 3.0, 7.0, 1.0, 0.05)]
     audio = []
     s = Scanner(SimRadio(tx=tx), on_audio=audio.append, enabled={"2m"})
+    s.command("hold", mode="until_quiet")
     logs = lock_events(s, 25)
     assert [l["f"] for l in logs] == [146_940_000, 146_940_000]
     for l in logs:
@@ -136,18 +137,21 @@ def test_steady_carrier_is_released_and_modulation_is_not():
     # that never stops but carries audio stays.
     tx = [(146_700_000, "CW", 1.0, 0.0, 0.0, 0.05)]
     s = Scanner(SimRadio(tx=tx), enabled={"2m"})
+    s.command("hold", mode="until_quiet")
     logs = lock_events(s, 15)
     assert len(logs) == 1 and logs[0]["why"] == "steady carrier, no audio", logs
     assert 10.0 <= logs[0]["seconds"] <= 11.0
     assert lock_events(s, 40) == [] and s.locked is None     # skipped, not relocked
     tx = [(146_940_000, "NFM", 1.0, 0.0, 0.0, 0.05)]
     s = Scanner(SimRadio(tx=tx), enabled={"2m"})
+    s.command("hold", mode="until_quiet")
     assert lock_events(s, 30) == [] and s.locked["f"] == 146_940_000
 
 
 def test_skip_and_lockout():
     tx = [(127_000_000, "AM", 1.0, 0.0, 0.0, 0.03)]       # ATIS: never stops
     s = Scanner(SimRadio(tx=tx), enabled={"air"})
+    s.command("hold", mode="until_quiet")
     lock_events(s, 2)
     assert s.locked and s.locked["f"] == 127_000_000
     s.command("skip")
@@ -203,9 +207,10 @@ def test_hold_modes():
     assert lock_events(s, 12) == [] and s.locked["f"] == 146_940_000
     s.command("skip")
     assert lock_events(s, 13)[0]["why"] == "skipped"
-    # Stay until the signal stops: the default, released after the hang time.
+    # Stay until the signal stops: released after the hang time.
     s = Scanner(SimRadio(tx=tx), enabled={"2m"})
-    assert s.hold == "until_quiet"
+    assert s.hold == "timed"                                   # the default
+    s.command("hold", mode="until_quiet")
     assert lock_events(s, 6)[0]["why"] == "quiet"
 
 
@@ -275,6 +280,7 @@ def test_continuous_scan_moves_on_in_its_direction():
     tx = [(145_100_000, "NFM", 2.0, 4.0, 0.0, 0.05),     # gaps longer than the hang
           (147_300_000, "NFM", 2.0, 4.0, 3.0, 0.05)]
     s = Scanner(SimRadio(tx=tx), enabled={"2m"})
+    s.command("hold", mode="until_quiet")
     s.command("scan", dir=1, cont=True)
     logs = lock_events(s, 20)
     seq = [l["f"] for l in logs]
@@ -541,7 +547,8 @@ def test_hf_groups_take_the_right_frequencies_and_modes():
     assert channel_map({"40m_ph"})[7_290_000]["mode"] == "LSB"
     assert channel_map({"40m_am"})[7_290_000]["mode"] == "AM"
     assert 7_280_000 not in channel_map({"40m_am"})
-    assert {category(BY_ID[i]) for i in ("cb", "cb_ssb", "bcast_am", "10m_fm")} == {"hf"}
+    assert {category(BY_ID[i]) for i in ("cb", "cb_ssb", "10m_fm")} == {"hf"}
+    assert {category(BY_ID[i]) for i in ("bcast_am", "bcast_fm")} == {"broadcast"}
     assert category(BY_ID["6m"]) == "vhf" and category(BY_ID["mil_air"]) == "uhf"
     assert [b["lo"] for b in BANDS] == sorted(b["lo"] for b in BANDS)
 
@@ -608,7 +615,7 @@ def test_an_alternative_band_plan_loads_from_scanner_bands(tmp_path):
     # Another country's plan, in a file of its own: the scanner uses it.
     import json, os, subprocess, sys
     plan = {"antennas": {"main": "Tuner 2 50 ohm"}, "default_antenna": "main",
-            "categories": [{"id": "vhf", "name": "VHF"}],
+            "categories": [{"id": "vhf", "name": "VHF", "below_mhz": 1000}],
             "groups": [{"id": "pmr", "group": "PMR446", "lo": 446.00625, "hi": 446.19375,
                         "mode": "NFM", "channels": [446.00625, 446.01875, 446.03125],
                         "default": True},
@@ -629,3 +636,32 @@ def test_an_alternative_band_plan_loads_from_scanner_bands(tmp_path):
                          cwd=os.path.dirname(os.path.abspath(__file__)),
                          env=dict(os.environ, SCANNER_BANDS=str(p)))
     assert "group pmr: mode must be one of" in out.stderr
+
+
+def test_settings_are_saved_as_made_and_restored_at_startup(tmp_path):
+    path = str(tmp_path / "settings.json")
+    first = Scanner(SimRadio(), settings_path=path, powered=False)
+    assert first.hold == "timed"                     # the first-run default
+    for name, kw in [("bands", dict(ids=["2m", "70cm", "no_such_group"])),
+                     ("squelch", dict(db=14)), ("hang", dict(s=4)),
+                     ("hold", dict(mode="until_quiet_or_timed", s=25)),
+                     ("band_squelch", dict(id="2m", db=20)),
+                     ("noise_squelch", dict(on=False)),
+                     ("page", dict(prefs=dict(vol=0.4, tstep="auto")))]:
+        first.command(name, **kw)
+    first.command("power", on=True)
+    first.command("scan", dir=-1)
+    first.command("pause", on=True)
+    first.step()                                     # commands apply in the radio thread
+    again = Scanner(SimRadio(), settings_path=path, powered=False)
+    assert again.enabled == {"2m", "70cm"}
+    assert (again.squelch_db, again.hang_s) == (14, 4)
+    assert (again.hold, again.hold_s) == ("until_quiet_or_timed", 25)
+    assert again.band_sq == {"2m": 20} and again.noise_sq is False
+    assert again.page == dict(vol=0.4, tstep="auto")
+    # Running, held and scanning down at shutdown: none of it comes back.
+    assert (again.powered, again.paused, again.direction) == (False, False, 1)
+    # An explicit choice wins over the file; a damaged file means defaults.
+    assert Scanner(SimRadio(), settings_path=path, enabled={"noaa"}, powered=False).enabled == {"noaa"}
+    open(path, "w").write("{not json")
+    assert Scanner(SimRadio(), settings_path=path, powered=False).hold == "timed"
