@@ -90,9 +90,15 @@ renamed later, at the user's decision.
   which `setLogLevel` does not filter; the user saw a line of 35 after
   startup. `soapy_env.py` registers a log handler that counts them. The
   scanner splits the count into sweeping (harmless) and listening (an
-  audio gap, also printed), and shows both on the page. The burst is
-  thought to be the 1.6 s first-position stall at stream start. That is
-  unconfirmed until a live run reports `ovf_listen`.
+  audio gap, also printed), and shows both on the page. The first live
+  report (2026-12-20) had listening overflows in bursts on UHF channels
+  (442.650, 453.3625, 488.2875 MHz) after a long run, not at stream
+  start, so the startup-stall theory does not explain them. The listen
+  block costs ~22 ms of its 50 ms budget offline, so steady overload is
+  not it either. The printed line now splits driver overflows (host or
+  USB fell behind) from queue drops (the scanner loop stalled 0.5 s) and
+  gives the longest pause between reads; read that before changing
+  anything.
 - **`SoapyRadio` reads on its own thread** (since 2026-12-19). The
   driver's buffer is fixed at 8 x 65536 samples, 65 ms at 8 MS/s, with no
   stream argument to enlarge it (`build/SoapySDRPlay3-system/
@@ -154,6 +160,71 @@ renamed later, at the user's decision.
   nothing in the console. To find such a fault, bisect on a scratch copy
   of `python-scanner/`, served with `--source sim`; serving the HTML
   statically renders fine and hides it.
+- **Heard is server-side (`scanner_heard.json`, 2026-12-19)**, up to
+  5,000 entries with notes, sent whole in `hello`; each stop has an `id`,
+  a UTC time and `rejected` (released by a quality check before it was
+  heard). Imports merge and skip bad entries rather than raising: a
+  command that raises in the radio thread sends the scanner into its
+  error-recovery path.
+- **Do not replace a page function by slicing to the next function's
+  name.** Replacing `drawLockouts` up to `logRow` silently deleted
+  `status()` and the experimental UI between them; the page loaded with
+  "status is not a function". Replace exact text, then compare the
+  page's function names with a copy from before the edit.
+- **Scan speed is mostly the retune.** `setFrequency` blocks a median
+  17 ms inside the driver. Reads are 16384 samples (a retune discards
+  the read in flight), the next position is tuned before the current
+  one is analyzed, and `SETTLE_S` is 10 ms against a measured settle of
+  at most 5 ms (`test_settle_after_retune`, 2026-12-19). Sweep 1.34 s
+  to 0.8 s. Re-measure before lowering `SETTLE_S` further.
+- **The band plan is `python-scanner/bands.json`** (2026-12-20), or the
+  file `SCANNER_BANDS` names; `bands.py` only loads, checks and answers
+  ownership. Edit groups there, not in Python. Field reference: README,
+  "Band plan file". Categories are `broadcast` (by the groups'
+  `category` field: AM and FM broadcast), then `hf`/`vhf`/`uhf` by
+  `below_mhz`.
+- **Settings persist** (2026-12-20) in `scanner_settings.json`, written
+  on every change listed in `Scanner.SAVED`, atomically. Checked groups,
+  hold mode and s, hang, squelch, toggles, and the page's own
+  prefs (volume, tuning step, show checked out) via the `page` command.
+  An explicit `enabled=` to `Scanner` wins over the file, which the
+  tests rely on. First-run hold mode is "timed" (Play s seconds). Power, Hold and direction are deliberately not
+  saved: every start is radio off (the user's rule, 2026-12-20).
+- **HF groups (2026-12-20)** are per band, phone and CW-and-data, all on
+  the `hf` antenna (tuner 1, where the EFHW goes). None is checked by
+  default, and none has been heard on the radio yet.
+- **The amateur AM windows are overlays**, the one break in "every
+  frequency has one owner": phone scans its whole band in sideband and
+  the AM group rescans its window in AM. `KNOWN_F` therefore has one
+  entry per frequency *and mode*; the peak and spill rules compare only
+  channels measured the same way; `am_carrier` (a 122 Hz look at the
+  raw block, carrier plus mirrored sidebands) decides AM against
+  sideband. Proven on the simulator only.
+- **Enter in the VFO used to press the focused button too.** After a
+  click on a scan button, typing 146.850 and Enter tuned there and then
+  started a scan, which stopped in VHF high: it looked like a wrong group
+  lookup. Buttons now blur on click and the VFO claims Enter and Escape.
+  Space (Hold) relies on the same blur.
+- **A seek looks into the DC-mask blind spot.** Channels within 150 kHz
+  of a position's center are measured only from the other parity, a
+  sweep later, so a seek used to pass over them; it now checks those
+  ahead of it from the shifted center before moving on.
+- **A sideband stop is only good to about 1 kHz.** The sweep's 977 Hz
+  bins cannot place a carrierless signal closer, which is enough to make
+  voice sound off-pitch. A fine search after the lock (for the
+  suppressed-carrier edge, on the 250 kS/s channel) is the fix, best
+  designed from real 40 m and 80 m recordings rather than the
+  simulator's single-tone sideband, which gives every candidate dial
+  within 2 kHz the same score.
+- **The planner's filter clamp once looped forever**: clamping a center
+  inside its filter edge, then stepping on, clamped it back each time,
+  and the window list grew until the machine ran out of memory and
+  took VS Code with it. The clamped window is the last one in its span.
+  `test_tuner_positions_stay_inside_the_hf_filters` bounds the count.
+- **Headless Chrome's virtual clock skips idle time**, so a page script
+  that waits for the server with `setTimeout` sees no reply. Drive
+  clicks over the DevTools protocol with real-time waits instead (aiohttp
+  is enough; no Playwright or Selenium here).
 - **Tuning step.** ↑ ↓ and the wheel step by the page's Tuning step.
   Auto uses the narrowest gridded group's channel spacing, or a list
   group's closest spacing (`step_hz` in `band_table`). A single selected
