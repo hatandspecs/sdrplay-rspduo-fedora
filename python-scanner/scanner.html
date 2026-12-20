@@ -20,7 +20,10 @@
   button:hover { border-color:var(--accent); }
   button:disabled { opacity:.4; cursor:default; }
   button.on { background:#1f3a52; border-color:var(--accent); }
-  .transport button { font-size:15px; min-width:2.7em; white-space:nowrap; }
+  .controls { display:flex; flex-direction:column; gap:6px; margin:12px 0 0; }
+  .controls .transport { display:grid; grid-template-columns:1.6fr repeat(4, 1fr); gap:6px; }
+  .transport button { font-size:15px; white-space:nowrap; }
+  .controls button.wide { width:100%; padding:9px; }
   label.inline { display:flex; align-items:center; gap:8px; color:var(--dim); }
   input[type=range] { width:120px; }
   #now { font-size:15px; }
@@ -56,7 +59,22 @@
   tr.off td:not(:first-child) { color:var(--dim); }
   tr.active td { background:#173024; }
   td.range, td.mode { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  p.tools { display:flex; gap:8px; align-items:center; margin:0 0 8px; }
+  p.tools label { margin-right:auto; }
+  .notecell { cursor:text; }
+  .notecell:hover, td.fq:hover { background:#1b2733; }
+  td.fq { cursor:pointer; }
+  .noteedit { width:100%; box-sizing:border-box; }
+  tr.rej { color:var(--dim); }
   td.range .excl { white-space:normal; max-width:14em; }
+  tr.node td { cursor:pointer; user-select:none; background:#1a1f27; }
+  tr.node.d0 td { background:#20262f; font-size:14px; }
+  tr.node:hover td { background:#243040; }
+  tr.node.d1 td { padding-left:26px; }
+  .twisty { display:inline-block; width:18px; color:var(--dim); }
+  #bands td.tw { white-space:nowrap; }
+  #log tr.leaf td:first-child, #lockouts tr.leaf td:first-child { padding-left:44px; }
+  #bands tr.leaf td:first-child { padding-left:26px; }
   td .notes { color:var(--warn); font-size:12px; margin-top:3px; }
   .small { color:var(--dim); font-size:12px; }
   #log td, #lockouts td { font-variant-numeric:tabular-nums; }
@@ -96,18 +114,20 @@
       <div class="line small" id="sweep"></div>
       <div class="line small" id="dropped"></div>
     </div>
-    <p class="transport" style="display:flex; gap:6px; margin:12px 0 0; flex-wrap:wrap">
-      <button id="audio" title="Turn the radio on">&#9654; Play</button>
-      <button id="pause" title="Stop the scan and hold the frequency playing now">Hold</button>
-      <button id="scanDownCont" title="Scan down, keep going">&#9664;&#9664;</button>
-      <button id="seekDown" title="Find next signal down and hold">&#9664;</button>
-      <button id="seekUp" title="Find next signal up and hold">&#9654;</button>
-      <button id="scanUpCont" title="Scan up, keep going">&#9654;&#9654;</button>
-    </p>
-    <p style="display:flex; gap:8px; margin:10px 0 0">
-      <button id="skip" disabled>Skip for 60 s</button>
-      <button id="lockout" disabled>Add to skip list</button>
-    </p>
+    <!-- Hold above the transport and the skip buttons below it, each full
+         width, so either is a straight move from any transport button. -->
+    <div class="controls">
+      <button id="pause" class="wide" title="Stop the scan and hold the frequency playing now (Space)">Hold</button>
+      <div class="transport">
+        <button id="audio" title="Turn the radio on">&#9654; Play</button>
+        <button id="scanDownCont" title="Scan down, keep going">&#9664;&#9664;</button>
+        <button id="seekDown" title="Find next signal down and hold">&#9664;</button>
+        <button id="seekUp" title="Find next signal up and hold">&#9654;</button>
+        <button id="scanUpCont" title="Scan up, keep going">&#9654;&#9654;</button>
+      </div>
+      <button id="lockout" class="wide" disabled>Add to skip list</button>
+      <button id="skip" class="wide" disabled>Skip for 60 s</button>
+    </div>
     <div class="settings">
       <h2 style="margin-top:16px">Settings</h2>
       <div class="setrow"><span>Volume</span><input id="vol" type="range" min="0" max="2" step="0.05" value="1"><span class="num" id="volv"> 100%</span></div>
@@ -136,25 +156,35 @@
       <button class="tab" data-tab="tab-info">Info</button>
     </div>
     <div id="tab-bands" class="tabpane">
+      <p class="tools"><span style="flex:1"></span><button id="bandsopen">Expand all</button><button id="bandsfold">Collapse all</button></p>
       <table id="bands">
         <thead><tr><th></th><th>Group</th><th>Range (MHz)</th><th>Who uses it</th><th>Mode, step</th><th title="Tuner positions this group adds to a sweep of the other checked groups">Positions added</th><th title="Check to override the master squelch with this group's own">Override master squelch (dB)</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
     <div id="tab-heard" class="tabpane" hidden>
-      <table id="log"><thead><tr><th>Time</th><th>MHz</th><th>Group</th><th>Length</th><th>Peak</th><th>Ended</th><th></th></tr></thead><tbody></tbody></table>
+      <p class="tools">
+        <label title="Stops the noise squelch or P25 check released before they were heard"><input type="checkbox" id="showrej"> Show checked out</label>
+        <button id="heardopen">Expand all</button><button id="heardfold">Collapse all</button>
+        <button id="heardexp">Export&hellip;</button><button id="heardimp">Import&hellip;</button>
+      </p>
+      <table id="log"><thead><tr><th>Time</th><th title="Click a frequency to add a note">MHz</th><th>Group</th><th>Length</th><th>Peak</th><th>Ended</th><th>Note</th><th></th></tr></thead><tbody></tbody></table>
     </div>
     <div id="tab-skip" class="tabpane" hidden>
-      <p style="margin:0 0 8px">
+      <p class="tools">
         <input id="addmhz" type="number" min="0.5" max="1300" step="0.0001" placeholder="MHz, e.g. 146.52" style="width:11em">
         <button id="add">Add</button>
+        <span style="flex:1"></span>
+        <button id="skipopen">Expand all</button><button id="skipfold">Collapse all</button>
+        <button id="skipexp">Export&hellip;</button><button id="skipimp">Import&hellip;</button>
       </p>
       <table id="lockouts"><tbody></tbody></table>
     </div>
     <div id="tab-info" class="tabpane info" hidden>
       <p><b>Reading the controls.</b> &#9654; Play turns the radio on and starts the audio;
         &#9632; Stop turns it off. Hold stops the scan and holds the frequency playing now;
-        press it again, or any scan button, to carry on. The frequency reads MHz.kHz.Hz. Click
+        press it again, or any scan button, to carry on. The space bar does the same, except
+        while typing in a box or the frequency. The frequency reads MHz.kHz.Hz. Click
         it once to select it all and type a frequency in MHz (146.52, then Enter). Click again
         to select the block of three digits under the pointer, and a third time for a single
         digit; typed digits then overwrite from there, &larr; and &rarr; move, Enter tunes,
@@ -203,26 +233,125 @@ function num(v, width) { return `<span class="num">${esc(String(v).padStart(widt
 function mhz(f) { return (f / 1e6).toFixed(4); }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
+// ---- Trees: HF, VHF and UHF, then group --------------------------------------
+// The Bands, Skip list and Heard tabs share this. Folded nodes are kept per
+// tab in localStorage, so the tree opens as it was left.
+const CAT_OTHER = "other";
+function catName(id) {
+  const c = (S.cats || []).find(x => x.id === id);
+  return c ? c.name : "Other";
+}
+function bandById(id) { return (S.bands || []).find(b => b.id === id); }
+function folded(tree) {
+  try { return new Set(JSON.parse(localStorage.getItem("fold-" + tree) || "[]")); }
+  catch (e) { return new Set(); }
+}
+function setFolded(tree, set) { localStorage.setItem("fold-" + tree, JSON.stringify([...set])); }
+function toggleFold(tree, key, redraw) {
+  const f = folded(tree);
+  f.has(key) ? f.delete(key) : f.add(key);
+  setFolded(tree, f);
+  redraw();
+}
+function foldAll(tree, keys, fold, redraw) { setFolded(tree, fold ? new Set(keys) : new Set()); redraw(); }
+// items -> [{cat, groups: [{band, key, items}]}], categories in order, groups
+// by frequency, items in the order given.
+function treeOf(items, bandIdOf) {
+  const order = new Map((S.bands || []).map((b, i) => [b.id, i]));
+  const cats = new Map();
+  for (const it of items) {
+    const b = bandById(bandIdOf(it));
+    const cat = b ? b.cat : CAT_OTHER, key = "g:" + (b ? b.id : "");
+    if (!cats.has(cat)) cats.set(cat, new Map());
+    const g = cats.get(cat);
+    if (!g.has(key)) g.set(key, {band: b, key, items: []});
+    g.get(key).items.push(it);
+  }
+  const rank = x => x.band ? order.get(x.band.id) : 1e9;
+  return (S.cats || []).map(c => c.id).concat([CAT_OTHER]).filter(c => cats.has(c))
+    .map(c => ({cat: c, groups: [...cats.get(c).values()].sort((x, y) => rank(x) - rank(y))}));
+}
+// A header row for a category (depth 0) or a group (depth 1).
+function nodeRow(tree, key, depth, label, extra, ncols, fold, redraw) {
+  const tr = document.createElement("tr");
+  tr.className = "node d" + depth;
+  tr.innerHTML = `<td colspan="${ncols}"><span class="twisty">${fold.has(key) ? "\u25B8" : "\u25BE"}</span>` +
+    `<b>${esc(label)}</b> <span class="small">${extra}</span></td>`;
+  tr.onclick = () => toggleFold(tree, key, redraw);
+  return tr;
+}
+// Category and group headers, then leaf rows from makeRow, for a tree tab.
+function drawTree(tb, tree, items, bandIdOf, ncols, makeRow, redraw) {
+  const fold = folded(tree), frag = document.createDocumentFragment();
+  for (const {cat, groups} of treeOf(items, bandIdOf)) {
+    const ck = "c:" + cat, n = groups.reduce((a, g) => a + g.items.length, 0);
+    frag.appendChild(nodeRow(tree, ck, 0, catName(cat), `${n}`, ncols, fold, redraw));
+    if (fold.has(ck)) continue;
+    for (const g of groups) {
+      frag.appendChild(nodeRow(tree, g.key, 1, g.band ? g.band.group : "Outside the band list",
+                               `${g.items.length}`, ncols, fold, redraw));
+      if (fold.has(g.key)) continue;
+      for (const it of g.items) { const tr = makeRow(it); tr.classList.add("leaf"); frag.appendChild(tr); }
+    }
+  }
+  tb.innerHTML = "";
+  tb.appendChild(frag);
+}
+// Every node key a list would draw, for Expand all / Collapse all.
+function treeKeys(items, bandIdOf) {
+  const keys = [];
+  for (const {cat, groups} of treeOf(items, bandIdOf)) { keys.push("c:" + cat); for (const g of groups) keys.push(g.key); }
+  return keys;
+}
+
+function setBands(ids) { send({cmd: "bands", ids: [...new Set(ids)]}); }
 function drawBands() {
   const tb = $("bands").tBodies[0];
   tb.innerHTML = "";
-  for (const b of S.bands) {
+  const fold = folded("bands");
+  for (const c of S.cats || []) {
+    const kids = S.bands.filter(b => b.cat === c.id);
+    if (!kids.length) continue;
+    const on = kids.filter(b => S.enabled.includes(b.id)).length;
+    const lo = Math.min(...kids.map(b => b.lo)), hi = Math.max(...kids.map(b => b.hi));
+    const tr = document.createElement("tr");
+    tr.className = "node d0 cat";
+    tr.innerHTML = `<td class="tw"><span class="twisty">${fold.has("c:" + c.id) ? "\u25B8" : "\u25BE"}</span><input type="checkbox" class="catbox" title="Check or uncheck every group in ${esc(c.name)}"></td>
+      <td colspan="6"><b>${esc(c.name)}</b>
+      <span class="small">${lo} to ${hi} MHz &middot; ${on} of ${kids.length} groups checked</span></td>`;
+    const box = tr.querySelector("input");
+    box.checked = on === kids.length;
+    box.indeterminate = on > 0 && on < kids.length;
+    box.onclick = e => e.stopPropagation();
+    box.onchange = () => {
+      const ids = kids.map(b => b.id);
+      setBands(on === kids.length ? S.enabled.filter(i => !ids.includes(i)) : S.enabled.concat(ids));
+    };
+    tr.onclick = () => toggleFold("bands", "c:" + c.id, drawBands);
+    tb.appendChild(tr);
+    for (const b of kids) drawBandRow(tb, b, fold.has("c:" + c.id));
+  }
+  syncBandSquelch();
+}
+function drawBandRow(tb, b, hidden) {
+  {
     const on = S.enabled.includes(b.id);
     const tr = document.createElement("tr");
     tr.id = "band-" + b.id;
-    tr.className = on ? "" : "off";
+    tr.className = (on ? "" : "off") + " leaf";
+    tr.hidden = hidden;
     tr.innerHTML = `<td><input type="checkbox" class="scan" ${on ? "checked" : ""}></td>
       <td><b>${esc(b.group)}</b><div class="small">${esc(b.tuner)}</div></td>
-      <td class="range">${esc(b.range)}${b.excludes.length ? `<div class="small excl">excludes ${esc(b.excludes.join(", "))}</div>` : ""}</td>
+      <td class="range">${esc(b.range)}${b.excludes.length ? `<div class="small excl">excludes ${esc(b.excludes.join(", "))}</div>` : ""}${
+        (b.overlays || []).length ? `<div class="small excl">part rescanned by ${esc(b.overlays.join(", "))}</div>` : ""}${
+        (b.overlay_of || []).length ? `<div class="small excl">rescans part of ${esc(b.overlay_of.join(", "))}</div>` : ""}</td>
       <td>${esc(b.who)}${b.notes ? `<div class="notes">${esc(b.notes)}</div>` : ""}</td>
       <td class="mode">${esc(b.mode)}<div class="small">${esc(b.step)}</div></td>
       <td class="range pos">${S.added && S.added[b.id] != null ? S.added[b.id] : b.windows}</td>
       <td class="sq"><input type="checkbox" class="own" title="Override the master squelch for this group">
         <input type="number" class="sqdb" min="0" max="60" step="1"></td>`;
-    tr.querySelector("input.scan").onchange = () => {
-      const ids = S.bands.filter(x => $("band-" + x.id).querySelector("input.scan").checked).map(x => x.id);
-      send({cmd: "bands", ids});
-    };
+    tr.querySelector("input.scan").onchange = e =>
+      setBands(e.target.checked ? S.enabled.concat([b.id]) : S.enabled.filter(i => i !== b.id));
     const own = tr.querySelector("input.own"), db = tr.querySelector("input.sqdb");
     own.onchange = () => {
       send({cmd: "band_squelch", id: b.id, db: own.checked ? (+db.value || S.squelch) : null});
@@ -230,7 +359,6 @@ function drawBands() {
     db.oninput = () => { if (own.checked && db.value !== "") send({cmd: "band_squelch", id: b.id, db: +db.value}); };
     tb.appendChild(tr);
   }
-  syncBandSquelch();
 }
 // Own-squelch boxes follow the server, except the one being typed in.
 function syncBandSquelch() {
@@ -247,16 +375,41 @@ function syncBandSquelch() {
 
 function drawLockouts() {
   drawSkipCount();
-  const tb = $("lockouts").tBodies[0];
-  tb.innerHTML = "";
-  for (const lo of S.lockouts || []) {
+  drawTree($("lockouts").tBodies[0], "skip", S.lockouts || [], lo => lo.band, 3, lockoutRow, drawLockouts);
+}
+function lockoutRow(lo) {
+  {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${lo.mhz.toFixed(4)}</td><td class="small">${esc(lo.why)}</td><td><button>Remove</button></td>`;
+    tr.innerHTML = `<td>${lo.mhz.toFixed(4)}</td><td class="notecell" title="Click to add a note"></td><td><button>Remove</button></td>`;
+    const td = tr.children[1];
+    drawNote(td, lo.note, lo.why);
+    td.onclick = () => editNote(td, lo.note || "", note => send({cmd: "lockout_note", mhz: lo.mhz, note}),
+                                () => drawNote(td, lo.note, lo.why));
     tr.querySelector("button").onclick = () => send({cmd: "unlockout", mhz: lo.mhz});
-    tb.appendChild(tr);
+    return tr;
   }
 }
-
+function drawNote(td, note, sub) {
+  td.innerHTML = (note ? `<div>${esc(note)}</div>` : "") +
+    (sub ? `<div class="small">${esc(sub)}</div>` : "") +
+    (!note && !sub ? `<span class="small">add a note</span>` : "");
+}
+// An inline editor: Enter or leaving the box saves, Escape cancels.
+function editNote(td, text, save, redraw) {
+  if (td.querySelector("input")) return;
+  td.innerHTML = "";
+  const box = document.createElement("input");
+  box.className = "noteedit"; box.maxLength = 500; box.value = text;
+  td.appendChild(box); box.focus();
+  let done = false;
+  const finish = ok => {
+    if (done) return; done = true;
+    if (ok && box.value !== text) save(box.value.trim()); else redraw();
+  };
+  box.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); };
+  box.onblur = () => finish(true);
+  box.onclick = e => e.stopPropagation();
+}
 // ---- Experimental (only with --experimental-classify) ---------------------
 // Nothing below runs, and nothing is added to the page, unless the server
 // says the experiment is on.
@@ -351,14 +504,41 @@ function status(m) {
       " While sweeping that costs one stale look; while listening it is a gap in the audio.";
 }
 
-function logRow(m) {
-  const tb = $("log").tBodies[0];
+function heardTime(h) {
+  if (!h.utc) return esc(h.time || "");
+  const d = new Date(h.utc), today = new Date().toDateString() === d.toDateString();
+  return (today ? "" : d.toLocaleDateString() + " ") + d.toLocaleTimeString([], {hour12: false});
+}
+function heardRow(h) {
   const tr = document.createElement("tr");
-  tr.innerHTML = `<td>${esc(m.time)}</td><td>${mhz(m.f)}</td><td>${esc(m.group)}</td><td>${m.seconds} s</td><td>${m.peak} dB</td><td class="small">${esc(m.why)}</td><td><button title="Add to skip list">Skip</button></td>`;
-  tr.querySelector("button").onclick = () => send({cmd: "lockout_add", mhz: m.f / 1e6});
-  tb.insertBefore(tr, tb.firstChild);
-  $("heardcount").textContent = `(${tb.rows.length})`;
-  while (tb.rows.length > 60) tb.deleteRow(-1);
+  tr.id = "h-" + h.id;
+  if (h.rejected) tr.className = "rej";
+  tr.innerHTML = `<td>${heardTime(h)}</td><td class="fq" title="Click to add a note">${mhz(h.f)}</td><td>${esc(h.group)}</td><td>${h.seconds} s</td><td>${h.peak} dB</td><td class="small">${esc(h.why)}</td><td class="notecell"></td><td><button title="Add to skip list">Skip</button></td>`;
+  const td = tr.children[6];
+  const draw = () => { td.innerHTML = h.note ? esc(h.note) : ""; };
+  draw();
+  const edit = () => editNote(td, h.note || "", note => { h.note = note; draw(); send({cmd: "heard_note", id: h.id, note}); }, draw);
+  tr.children[1].onclick = edit; td.onclick = edit;
+  tr.querySelector("button").onclick = () => send({cmd: "lockout_add", mhz: h.f / 1e6});
+  return tr;
+}
+function heardShown() { return (S.heard || []).filter(h => $("showrej").checked || !h.rejected); }
+function drawHeard() {
+  drawTree($("log").tBodies[0], "heard", heardShown(), h => h.band, 8, heardRow, drawHeard);
+  drawHeardCount();
+}
+function drawHeardCount() {
+  const all = (S.heard || []).length, rej = (S.heard || []).filter(h => h.rejected).length;
+  $("heardcount").textContent = $("showrej").checked || !rej ? `(${all})` : `(${all - rej}, ${rej} checked out)`;
+}
+function logRow(m) {
+  S.heard = S.heard || [];
+  S.heard.unshift(m);
+  if (S.heard.length > 5000) S.heard.length = 5000;
+  // Redrawn as a tree, at most a few times a second.
+  if ((!m.rejected || $("showrej").checked) && !logRow.t)
+    logRow.t = setTimeout(() => { logRow.t = null; drawHeard(); }, 300);
+  drawHeardCount();
 }
 
 function play(buf) {
@@ -510,8 +690,11 @@ $("vfo").addEventListener("click", e => {
 });
 document.addEventListener("click", e => { if (ed && !e.target.closest("#vfo")) vfoCancel(); });
 function vfoKey(e) {
-  if (e.key === "Enter") return vfoCommit();
-  if (e.key === "Escape") return vfoCancel();
+  // Claimed here: otherwise the browser also presses whichever button
+  // still has the focus (a scan button would move straight off the
+  // frequency just typed).
+  if (e.key === "Enter") { e.preventDefault(); return vfoCommit(); }
+  if (e.key === "Escape") { e.preventDefault(); return vfoCancel(); }
   if (ed.kind === "all" || ed.kind === "typed") {
     if (/^[0-9.]$/.test(e.key)) {
       if (ed.kind === "all") ed = {digits: ed.digits, kind: "typed", text: ""};
@@ -543,9 +726,25 @@ function vfoKey(e) {
   e.preventDefault();
   vfoRender();
 }
+// A clicked button gives up the focus, so Enter and Space never press it again.
+document.addEventListener("click", e => { const b = e.target.closest("button"); if (b) b.blur(); });
+// Space holds and resumes, except while typing in a field or the VFO.
+function typing() {
+  const a = document.activeElement;
+  if (!a) return false;
+  if (a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable) return true;
+  return a.tagName === "INPUT" && !["checkbox", "radio", "range", "button"].includes(a.type);
+}
+document.addEventListener("keydown", e => {
+  if (e.key !== " " || e.ctrlKey || e.metaKey || e.altKey || e.repeat || typing() || ed) return;
+  e.preventDefault();                     // no checkbox toggled, no page scrolled
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  $("pause").click();
+});
 // Typing a digit anywhere starts a frequency entry; keys go to the VFO while editing.
 document.addEventListener("keydown", e => {
   const tag = document.activeElement && document.activeElement.tagName;
+  if (e.key === " ") return;
   if (tag === "INPUT" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
   if ((e.key === "ArrowUp" || e.key === "ArrowDown") && (!ed || ed.kind === "all")) {
     e.preventDefault();
@@ -560,6 +759,47 @@ document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
   document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === b));
   document.querySelectorAll(".tabpane").forEach(p => p.hidden = p.id !== b.dataset.tab);
 });
+// ---- Export and import (file saver and picker) ------------------------------
+async function saveJson(name, kind, entries) {
+  const text = JSON.stringify({type: kind, version: 1, exported: new Date().toISOString(), entries}, null, 1);
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await showSaveFilePicker({suggestedName: name,
+        types: [{description: "JSON", accept: {"application/json": [".json"]}}]});
+      const w = await h.createWritable(); await w.write(text); await w.close();
+      return;
+    } catch (e) { if (e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a");            // browsers without a save dialog API
+  a.href = URL.createObjectURL(new Blob([text], {type: "application/json"}));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function openJson(onEntries) {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = ".json,application/json";
+  inp.onchange = async () => {
+    if (!inp.files.length) return;
+    try {
+      const d = JSON.parse(await inp.files[0].text());
+      onEntries(Array.isArray(d) ? d : d.entries || []);
+    } catch (e) { $("conn").textContent = "Import failed: not a JSON file of entries"; }
+  };
+  inp.click();
+}
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+$("heardexp").onclick = () => saveJson(`scanner-heard-${stamp()}.json`, "rspduo-scanner-heard", S.heard || []);
+$("heardimp").onclick = () => openJson(entries => send({cmd: "heard_import", entries}));
+$("skipexp").onclick = () => saveJson(`scanner-skip-list-${stamp()}.json`, "rspduo-scanner-skip-list", S.lockouts || []);
+$("skipimp").onclick = () => openJson(entries => send({cmd: "lockout_import", entries}));
+$("showrej").onchange = drawHeard;
+for (const [tree, list, bandOf, redraw] of [
+    ["heard", heardShown, h => h.band, () => drawHeard()],
+    ["skip", () => S.lockouts || [], lo => lo.band, () => drawLockouts()],
+    ["bands", () => S.bands || [], b => b.id, () => drawBands()]]) {
+  $(tree + "open").onclick = () => foldAll(tree, [], false, redraw);
+  $(tree + "fold").onclick = () => foldAll(tree, treeKeys(list(), bandOf), true, redraw);
+}
 function drawAdded() {
   for (const b of S.bands || []) {
     const td = $("band-" + b.id) && $("band-" + b.id).querySelector("td.pos");
@@ -586,7 +826,7 @@ function drawHold(modes, cur) {
 $("holds").oninput = () => { const v = +$("holds").value; if (v >= 1) send({cmd: "hold", s: v}); };
 function addTyped() {
   const v = parseFloat($("addmhz").value);
-  if (!(v >= 25 && v <= 1300)) { $("addmhz").focus(); return; }
+  if (!(v >= 0.5 && v <= 1300)) { $("addmhz").focus(); return; }
   send({cmd: "lockout_add", mhz: v});
   $("addmhz").value = "";
 }
@@ -612,10 +852,16 @@ function connect() {
       if (m.experimental) buildExperimental(m.experimental);
       drawStep();
       $("conn").textContent = "connected to " + m.radio;
-      drawBands(); drawLockouts();
+      drawBands(); drawLockouts(); drawHeard();
       status(Object.assign({}, m, {mode: "scanning"}));   // draw at once, before any status
     } else if (m.type === "status") status(m);
     else if (m.type === "log") logRow(m);
+    else if (m.type === "heard") { S.heard = m.entries; drawHeard(); }
+    else if (m.type === "heard_note") {
+      const h = (S.heard || []).find(x => x.id === m.id);
+      if (h) { h.note = m.note; const tr = $("h-" + m.id); if (tr) tr.children[6].textContent = m.note; }
+    }
+    else if (m.type === "notice") $("conn").textContent = m.text;
     else if (m.type === "error") { console.warn(m.text); $("conn").textContent = m.text; }
   };
 }

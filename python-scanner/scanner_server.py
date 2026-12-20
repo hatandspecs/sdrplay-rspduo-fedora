@@ -23,7 +23,7 @@ import threading
 import numpy as np
 from aiohttp import WSCloseCode, WSMsgType, web
 
-from bands import BANDS
+from bands import BANDS, CATEGORIES
 from demod import AUDIO_RATE
 from scanner import Scanner, SimRadio, SoapyRadio, plan_windows
 
@@ -43,18 +43,22 @@ def step_hz(b):
 def band_table():
     """The bands as the page shows them, with windows per band for the
     "Positions" column."""
-    from bands import inner_groups, own_channels
+    from bands import category, inner_groups, overlays_on, own_channels
     rows = []
     for b in BANDS:
         n = len(plan_windows({f: b for f in own_channels(b)}, 0))
-        rows.append(dict(id=b["id"], group=b["group"],
+        rows.append(dict(id=b["id"], group=b["group"], cat=category(b),
                          range=f"{b['lo']:g} to {b['hi']:g}", who=b["who"],
                          notes=b["notes"], mode=b["mode"], default=b["default"],
                          step=(f"{b['step_khz']:g} kHz" if b.get("step_khz")
                                else f"{len(b['channels'])} channels"),
                          tuner="Tuner 1" if b["antenna"].startswith("Tuner 1") else "Tuner 2",
                          lo=b["lo"], hi=b["hi"], step_hz=step_hz(b), grid=bool(b.get("step_khz")),
-                         windows=n, excludes=[i["group"] for i in inner_groups(b)]))
+                         windows=n, excludes=[i["group"] for i in inner_groups(b)],
+                         overlays=[o["group"] for o in overlays_on(b)],
+                         overlay_of=[o["group"] for o in BANDS
+                                     if b["overlay"] and o is not b and not o["overlay"]
+                                     and o["lo"] <= b["lo"] and b["hi"] <= o["hi"]]))
     return rows
 
 
@@ -95,7 +99,9 @@ async def ws_handler(request):
     await ws.prepare(request)
     hub, scanner = app["hub"], app["scanner"]
     hello = scanner.state()
-    hello.update(type="hello", bands=band_table(), audio_rate=AUDIO_RATE)
+    hello.update(type="hello", bands=band_table(), audio_rate=AUDIO_RATE,
+                 cats=[dict(id=c, name=n) for c, n, _ in CATEGORIES],
+                 heard=list(scanner.heard))
     await ws.send_str(json.dumps(hello))
     hub.clients.add(ws)
     async for msg in ws:
@@ -145,6 +151,8 @@ def main():
                                     else os.path.join(HERE, "scanner_lockouts.json")),
                       settings_path=(None if opt.source == "sim"
                                      else os.path.join(HERE, "scanner_settings.json")),
+                      heard_path=(None if opt.source == "sim"
+                                  else os.path.join(HERE, "scanner_heard.json")),
                       tap=tap)
     stop = threading.Event()
 

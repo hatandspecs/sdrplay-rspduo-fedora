@@ -35,6 +35,11 @@ SKIP_S = 30.0                       # a channel that failed is left this long
 VOICE = {"Speech", "Child speech, kid speaking", "Conversation", "Narration, monologue",
          "Speech synthesizer", "Shout", "Whispering"}      # synthesizer: NOAA weather
 MUSIC = {"Music", "Singing", "Choir", "Rapping"}
+# Plus every genre and mood class, "Pop music" through "Scary music" in the
+# class map. On FM broadcast a choral station scored "Vocal music", "A
+# capella" and "Gospel music" at 0.2-0.7 while "Music" sat below 0.3.
+# Single instruments are left out: "Bell" or "Chime" could fire on a tone.
+MUSIC_SPAN = ("Pop music", "Scary music")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -48,7 +53,9 @@ class Yamnet:
         with open(os.path.join(model_dir, "yamnet_class_map.csv")) as fh:
             self.names = [r["display_name"] for r in csv.DictReader(fh)]
         self.voice = [i for i, n in enumerate(self.names) if n in VOICE]
-        self.music = [i for i, n in enumerate(self.names) if n in MUSIC]
+        lo, hi = (self.names.index(n) for n in MUSIC_SPAN)
+        self.music = sorted({i for i, n in enumerate(self.names) if n in MUSIC}
+                            | set(range(lo, hi + 1)))
 
     def scores(self, x16):
         """x16: FRAME samples at 16 kHz, -1..1. Returns (voice, music, top)."""

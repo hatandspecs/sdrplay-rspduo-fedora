@@ -57,11 +57,13 @@ def test_each_frequency_belongs_to_one_group():
     assert chan[154_570_000]["id"] == "murs"
     assert chan[162_400_000]["id"] == "noaa"
     assert chan[150_000_000]["id"] == "vhf_high"
-    # No two groups keep channels a few kHz apart (Railroad's 15 kHz grid
-    # against VHF high's 12.5 kHz one used to leave 37 such pairs).
+    # No two groups keep channels closer than either group's own spacing
+    # (Railroad's 15 kHz grid against VHF high's 12.5 kHz one used to leave
+    # 37 such pairs). Sideband groups meeting on a 1 kHz grid are 1 kHz apart.
+    step = lambda b: b["step_khz"] * 1000 if b.get("step_khz") else 5_000
     f = np.array(sorted(OWNER))
-    assert not [(a, b) for a, b in zip(f[:-1], f[1:])
-                if b - a < 5_000 and OWNER[a]["id"] != OWNER[b]["id"]]
+    assert not [(a, b) for a, b in zip(f[:-1], f[1:]) if OWNER[a]["id"] != OWNER[b]["id"]
+                and b - a < min(5_000, step(OWNER[a]), step(OWNER[b]))]
 
 
 def test_unchecked_inner_group_is_not_heard_through_outer():
@@ -332,7 +334,8 @@ class FakeDev:
     def readStream(self, st, bufs, n, timeoutUs=0):
         class R: pass
         r = R()
-        time.sleep(n / self.fs)                       # real-time pacing
+        self.t += n / self.fs                         # real-time pacing, against the
+        time.sleep(max(0.0, self.t - time.monotonic()))   # clock so short reads keep up
         bufs[0][:n] = self.freq / 1e6                 # every sample carries its frequency
         r.ret = n
         return r
@@ -345,6 +348,7 @@ def fake_radio():
     r.dev, r.stream, r.RX, r.fs, r.antenna, r.freq = FakeDev(), None, 0, 8_000_000, "x", None
     r.active, r.cv, r.q, r.qn, r.gen, r.err = False, threading.Condition(), collections.deque(), 0, 0, None
     r.sw_drops, r.last_read, r._run, r._thr = 0, 0.0, False, None
+    r.tune_ms, r.first_ms, r._t_tuned = collections.deque(), collections.deque(), None
     return r
 
 
@@ -474,3 +478,154 @@ def test_skip_list_can_be_ignored():
     s.command("use_skips", on=True)
     s.step()
     assert s.is_locked_out(146_940_000)
+
+
+# -- Heard list and skip-list notes, export and import ------------------------
+
+def test_heard_is_kept_saved_noted_and_marks_checked_out_stops(tmp_path):
+    path = tmp_path / "heard.json"
+    tx = [(146_940_000, "NFM", 1.0, 0.0, 0.0, 0.05),
+          (146_520_000, "NOISE", 1.0, 0.0, 0.0, 0.05)]
+    s = Scanner(SimRadio(tx=tx), enabled={"2m"}, heard_path=str(path))
+    s.command("hold", mode="timed", s=1)
+    lock_events(s, 8)
+    assert s.heard and all(h["id"] and h["utc"].endswith("Z") for h in s.heard)
+    assert {h["rejected"] for h in s.heard if h["f"] == 146_520_000} == {True}
+    assert {h["rejected"] for h in s.heard if h["f"] == 146_940_000} == {False}
+    hid = s.heard[0]["id"]
+    s.command("heard_note", id=hid, note="net control")
+    s.step()
+    again = Scanner(SimRadio(tx=[]), enabled={"2m"}, heard_path=str(path))
+    assert next(h for h in again.heard if h["id"] == hid)["note"] == "net control"
+
+
+def test_heard_import_merges_and_skips_bad_entries():
+    s = Scanner(SimRadio(tx=[]), enabled={"2m"})
+    n = s._import_heard([{"id": "a", "f": 146_940_000, "utc": "2026-12-18T10:00:00Z", "note": "x"},
+                         {"id": "b", "f": 162_400_000, "utc": "2026-12-19T10:00:00Z"},
+                         {"f": "not a number"}, "junk"])
+    assert n == 2 and [h["id"] for h in s.heard] == ["b", "a"]          # newest first
+    s._import_heard([{"id": "a", "f": 146_940_000, "utc": "2026-12-18T10:00:00Z"}])
+    assert next(h for h in s.heard if h["id"] == "a")["note"] == "x"  # a note made here stays
+
+
+def test_skip_list_notes_and_import(tmp_path):
+    path = tmp_path / "skip.json"
+    s = Scanner(SimRadio(tx=[]), enabled={"2m"}, lockout_path=str(path))
+    n = s._import_lockouts([{"mhz": 146.52, "why": "simplex", "note": "calling"},
+                            {"mhz": 144.39, "note": "APRS digi"},       # already listed
+                            {"mhz": 5000}, {"mhz": "x"}])
+    assert n == 2
+    s.command("lockout_note", mhz=146.52, note="national calling")
+    s.step()
+    again = Scanner(SimRadio(tx=[]), enabled={"2m"}, lockout_path=str(path))
+    by = {lo["mhz"]: lo for lo in again.lockouts}
+    assert by[146.52]["note"] == "national calling" and by[144.39]["note"] == "APRS digi"
+    assert sum(1 for lo in again.lockouts if lo["mhz"] == 144.39) == 1
+
+
+# -- HF groups, filter edges, trees -------------------------------------------
+
+def test_hf_groups_take_the_right_frequencies_and_modes():
+    from bands import category
+    from scanner import band_for
+    for hz, gid, mode in [(7_258_000, "40m_ph", "LSB"), (7_290_000, "40m_am", "AM"),
+                          (3_916_000, "80m_ph", "LSB"), (3_885_000, "75m_am", "AM"),
+                          (14_230_000, "20m_ph", "USB"), (14_074_000, "20m_cw", "USB"),
+                          (10_136_000, "30m_cw", "USB"), (5_357_000, "60m", "USB"),
+                          (29_100_000, "10m_am", "AM"), (29_600_000, "10m_fm", "NFM"),
+                          (144_200_000, "2m_ssb", "USB"), (432_100_000, "70cm_ssb", "USB")]:
+        b = band_for(hz)
+        assert (b["id"], b["mode"]) == (gid, mode), hz
+    # The AM windows overlay the phone groups: phone keeps them in sideband.
+    assert channel_map({"40m_ph"})[7_290_000]["mode"] == "LSB"
+    assert channel_map({"40m_am"})[7_290_000]["mode"] == "AM"
+    assert 7_280_000 not in channel_map({"40m_am"})
+    assert {category(BY_ID[i]) for i in ("cb", "cb_ssb", "bcast_am", "10m_fm")} == {"hf"}
+    assert category(BY_ID["6m"]) == "vhf" and category(BY_ID["mil_air"]) == "uhf"
+    assert [b["lo"] for b in BANDS] == sorted(b["lo"] for b in BANDS)
+
+
+def test_tuner_positions_stay_inside_the_hf_filters():
+    # The RSPduo picks a front-end filter by the tuned center; a position
+    # must not reach across 2, 12 or 30 MHz to channels on the other side.
+    from scanner import FILTER_EDGES_HZ
+    side = lambda hz: int(np.searchsorted(FILTER_EDGES_HZ, hz, side="right"))
+    chan = channel_map({b["id"] for b in BANDS})
+    for parity in (0, 1):
+        w = plan_windows(chan, parity)
+        assert len(w) < 200                          # and the planner ends
+        for c, ant, fs in w:
+            assert {side(f) for f in fs} == {side(c)}, (c, parity)
+
+
+def test_two_sideband_stations_4_khz_apart_are_both_heard():
+    # Sideband stations sit a few kHz apart; the 10 kHz peak rule for FM
+    # channels would hide the weaker one.
+    tx = [(7_200_000, "LSB", 1.0, 0.0, 0.0, 0.02),
+          (7_204_000, "LSB", 1.0, 0.0, 0.0, 0.01)]
+    s = Scanner(SimRadio(tx=tx), enabled={"40m_ph"})
+    s.command("hold", mode="timed", s=2)
+    found = {l["f"] for l in lock_events(s, 12)}
+    # The sweep's 977 Hz bins place a sideband station to about 1 kHz.
+    for f in (7_200_000, 7_204_000):
+        assert any(abs(g - f) <= 1_000 for g in found), (f, found)
+
+
+def test_skip_list_and_heard_entries_carry_their_group():
+    s = Scanner(SimRadio(tx=[]), enabled={"2m"})
+    assert next(lo for lo in s.lockouts if lo["mhz"] == 144.0)["band"] == "2m_cw"
+    s._apply("lockout_add", {"mhz": 7.29})
+    assert next(lo for lo in s.lockouts if lo["mhz"] == 7.29)["band"] == "40m_am"
+    s._import_heard([dict(f=146_850_000, utc="2026-12-20T01:00:00Z", id="a"),
+                     dict(f=2_000_000_000, utc="2026-12-20T01:01:00Z", id="b")])
+    assert {h["id"]: h["band"] for h in s.heard} == {"a": "2m", "b": None}
+
+
+def test_am_window_overlays_the_phone_band():
+    # An AM station on 7.295 and a sideband one on 7.287, inside the AM
+    # window. Phone alone hears both in sideband; AM alone only the AM
+    # station; both checked, each in its own mode.
+    am = (7_295_000, "AM", 1.0, 0.0, 0.0, 0.02)
+    ssb = (7_287_000, "LSB", 1.0, 0.0, 0.0, 0.02)
+
+    def stops(enabled, tx):
+        s = Scanner(SimRadio(tx=tx), enabled=enabled)
+        s.command("hold", mode="timed", s=1)
+        return {(l["f"], l["demod"]) for l in lock_events(s, 10)}
+
+    got = stops({"40m_am"}, [am, ssb])
+    assert got == {(7_295_000, "AM")}, got
+    got = stops({"40m_ph", "40m_am"}, [am, ssb])
+    assert (7_295_000, "AM") in got, got
+    assert any(m == "LSB" and abs(f - 7_287_000) <= 1_000 for f, m in got), got
+    assert not [f for f, m in got if m == "LSB" and 7_294_000 <= f <= 7_301_000], got
+    got = stops({"40m_ph"}, [ssb])
+    assert got and all(m == "LSB" for f, m in got), got
+
+
+def test_an_alternative_band_plan_loads_from_scanner_bands(tmp_path):
+    # Another country's plan, in a file of its own: the scanner uses it.
+    import json, os, subprocess, sys
+    plan = {"antennas": {"main": "Tuner 2 50 ohm"}, "default_antenna": "main",
+            "categories": [{"id": "vhf", "name": "VHF"}],
+            "groups": [{"id": "pmr", "group": "PMR446", "lo": 446.00625, "hi": 446.19375,
+                        "mode": "NFM", "channels": [446.00625, 446.01875, 446.03125],
+                        "default": True},
+                       {"id": "2m", "group": "2 m", "lo": 144.0, "hi": 146.0, "mode": "NFM",
+                        "step_khz": 12.5}]}
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan))
+    code = ("from bands import BANDS, BY_ID, category; from scanner import band_for; "
+            "print(len(BANDS), BY_ID['pmr']['antenna'], category(BY_ID['2m']), "
+            "band_for(446_018_750)['group'])")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.abspath(__file__)),
+                         env=dict(os.environ, SCANNER_BANDS=str(p)))
+    assert out.stdout.split() == ["2", "Tuner", "2", "50", "ohm", "vhf", "PMR446"], out.stderr
+    plan["groups"][0]["mode"] = "FM"
+    p.write_text(json.dumps(plan))
+    out = subprocess.run([sys.executable, "-c", "import bands"], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.abspath(__file__)),
+                         env=dict(os.environ, SCANNER_BANDS=str(p)))
+    assert "group pmr: mode must be one of" in out.stderr

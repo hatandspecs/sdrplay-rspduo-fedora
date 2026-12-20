@@ -34,8 +34,8 @@ import time
 import numpy as np
 from scipy import signal
 
-from bands import (BANDS, BY_ID, DEFAULT_LOCKOUTS, OWNER, TUNER2, channel_map,
-                   contains, owns_range, _given_up)
+from bands import (BANDS, BY_ID, DEFAULT_ANTENNA, DEFAULT_LOCKOUTS, OVERLAY_CHANNELS, OWNER,
+                   channel_map, contains, owns_range, _given_up)
 from demod import AUDIO_RATE, ChannelDemod, Channelizer
 from quality import Quality
 
@@ -44,7 +44,7 @@ SWEEP_BW = 8_000_000
 USABLE_HZ = 3_500_000          # each side of the window center
 DC_MASK_HZ = 150_000           # each side of the window center
 SHIFT_HZ = 400_000             # window shift on alternate sweeps
-SETTLE_S = 0.02                # samples discarded after a retune
+SETTLE_S = 0.01                # discarded after a retune; measured max 5 ms (test_live)
 NFFT = 8192
 FRAMES = 8
 LOCK_FS = 250_000
@@ -68,6 +68,8 @@ DET_HALF_HZ = {"NFM": 4_000, "AM": 3_000, "WFM": 75_000, "LSB": 1_350, "USB": 1_
 # signal has no carrier, only its audio 300 Hz to 3 kHz to one side.
 DET_CENTER_HZ = {"LSB": -1_650, "USB": 1_650}
 LOCKOUT_TOL_HZ = 3_000
+HEARD_MAX = 5_000                 # Heard entries kept (and saved), newest first
+NOTE_MAX = 500                    # characters in a note
 PEAK_HZ = 10_000               # a hit must be the strongest channel this close
 # Farther out, a hit this far below a channel within SPILL_HZ is that
 # channel's spill, not a station: a strong NFM signal measured 62-65 dB
@@ -98,7 +100,34 @@ HOLD_MODES = {
     "until_quiet": "Until the signal stops",
     "until_quiet_or_timed": "Until it stops or s seconds",
 }
-KNOWN_F = np.array(sorted(OWNER))   # every group's channels, for measuring
+# The RSPduo's front-end filters change at these frequencies, chosen by the
+# tuned center; a frequency on an edge belongs to the filter above it. A tuner position stays between two of them, so 160 m is not
+# heard through the 2-12 MHz filter from a center at 4 MHz. Only the HF
+# edges are listed; above 30 MHz the plan is as it was.
+FILTER_EDGES_HZ = (2_000_000, 12_000_000, 30_000_000)
+# Sideband stations sit a few kHz apart and have no carrier: a hit need
+# only be the strongest within 2 kHz, and spill is looked for within 6. One
+# station lights the 1 kHz channels within about 1.5 kHz of its dial (the
+# sweep's bins are 977 Hz), so 3 kHz hid a second station 4 kHz away.
+# The same bins limit where a sideband stop lands to about +/-1 kHz.
+PEAK_MODE_HZ = {"LSB": 2_000, "USB": 2_000}
+SPILL_MODE_HZ = {"LSB": 6_000, "USB": 6_000}
+# Every group's channels, for measuring: one entry per frequency and mode,
+# so an overlay's channel (AM on 40 m) is measured as AM beside the phone
+# group's sideband measurement of the same frequency.
+_KNOWN = sorted([(f, b["mode"], b["id"]) for f, b in OWNER.items()]
+                + [(f, b["mode"], b["id"]) for f, b in OVERLAY_CHANNELS])
+KNOWN_F = np.array([k[0] for k in _KNOWN], dtype=np.int64)
+KNOWN_MODE = np.array([k[1] for k in _KNOWN])
+KNOWN_BAND = [BY_ID[k[2]] for k in _KNOWN]
+# Full-carrier AM, told from sideband on the same frequency (am_carrier):
+# within 150 Hz of the channel a line stands AM_CARRIER_DB above the audio
+# 0.3 to 3 kHz either side, and the two sides match within AM_SYMMETRY_DB
+# (AM's sidebands mirror each other; a sideband signal has one side only).
+# The sweep's 977 Hz bins cannot see this, so the raw block is looked at
+# again, 122 Hz per bin, for the few channels that need it.
+AM_CARRIER_DB = 10.0
+AM_SYMMETRY_DB = 10.0
 FREQ_RANGE_MHZ = (0.5, 1300.0)      # what the page may tune or add to the skip list
 
 
@@ -110,16 +139,31 @@ def band_for(f):
     claims only frequencies beside one of its own. Outside every band:
     listen in narrow FM on tuner 2."""
     f = int(round(f))
+    for b in BANDS:                     # an AM window is typed into for its AM
+        if b["overlay"] and b["lo"] * 1e6 - 1 <= f <= b["hi"] * 1e6 + 1:
+            return b
     if f in OWNER:
         return OWNER[f]
-    inside = [b for b in BANDS if b["lo"] * 1e6 - 1 <= f <= b["hi"] * 1e6 + 1]
+    inside = [b for b in BANDS if b["lo"] * 1e6 - 1 <= f <= b["hi"] * 1e6 + 1 and not b["overlay"]]
     inside = [b for b in inside
               if owns_range(b) or not any(contains(o, b) for o in BANDS)
               or any(_given_up(f, o, b) for o in BANDS if contains(o, b))]
     if inside:
         return min(inside, key=lambda b: b["hi"] - b["lo"])
-    return dict(id=None, group="Outside the band list", mode="NFM", antenna=TUNER2,
+    return dict(id=None, group="Outside the band list", mode="NFM", antenna=DEFAULT_ANTENNA,
                 lo=f / 1e6, hi=f / 1e6)
+
+
+def _tag_bands(entries, key, scale):
+    """Set each entry's "band" to the id of the group its frequency belongs
+    to (None outside every group), for the page's trees. Redone on every
+    load, so entries follow the band list when it changes."""
+    for e in entries:
+        try:
+            e["band"] = band_for(float(e[key]) * scale)["id"]
+        except (KeyError, TypeError, ValueError):
+            e["band"] = None
+    return entries
 
 
 def plan_windows(chan, parity):
@@ -136,9 +180,12 @@ def plan_windows(chan, parity):
     for ant, freqs in sorted(by_ant.items()):
         freqs = np.array(sorted(freqs))
         # Split into spans separated by more than one window, so empty
-        # stretches between bands are not swept.
-        cuts = np.where(np.diff(freqs) > 2 * USABLE_HZ)[0] + 1
+        # stretches between bands are not swept, and at the filter edges.
+        side = np.searchsorted(FILTER_EDGES_HZ, freqs, side="right")
+        cuts = np.where((np.diff(freqs) > 2 * USABLE_HZ) | (np.diff(side) != 0))[0] + 1
         for span in np.split(freqs, cuts):
+            k = int(np.searchsorted(FILTER_EDGES_HZ, span[0], side="right"))
+            top = FILTER_EDGES_HZ[k] if k < len(FILTER_EDGES_HZ) else None
             if span[-1] - span[0] <= 2 * (USABLE_HZ - SHIFT_HZ):
                 # Fits in one window: center on it. This keeps the tuner in
                 # the band's own preselector filter; AM broadcast would
@@ -147,12 +194,18 @@ def plan_windows(chan, parity):
                 d = np.abs(span - c)
                 out.append((c, ant, [int(f) for f in span[d > DC_MASK_HZ]]))
                 continue
-            c = span[0] - shift + USABLE_HZ
+            c, done = span[0] - shift + USABLE_HZ, -np.inf
             while c - USABLE_HZ <= span[-1]:
+                last = top is not None and c > top - USABLE_HZ - shift
+                if last:                            # stay inside the filter
+                    c = top - USABLE_HZ - shift
                 d = np.abs(span - c)
-                sel = span[(d <= USABLE_HZ) & (d > DC_MASK_HZ)]
+                sel = span[(d <= USABLE_HZ) & (d > DC_MASK_HZ) & (span > done)]
                 if len(sel):
                     out.append((int(c), ant, [int(f) for f in sel]))
+                if last:
+                    break
+                done = c + USABLE_HZ
                 c += 2 * USABLE_HZ
     out.sort(key=lambda w: w[0])                    # frequency order, both tuners
     return out
@@ -201,6 +254,11 @@ class SoapyRadio:
         self.last_read = 0.0
         self._run = False
         self._thr = None
+        # Retune timing, for the live tests: how long setFrequency blocks,
+        # and how long until the first block read after it arrives.
+        self.tune_ms = collections.deque(maxlen=500)
+        self.first_ms = collections.deque(maxlen=500)
+        self._t_tuned = None
 
     def _start(self):
         if self.active:
@@ -224,7 +282,9 @@ class SoapyRadio:
                 self.qn = 0
 
     def _reader(self):
-        buf = np.empty(1 << 16, np.complex64)
+        # 16384 samples (2 ms) per read: a retune discards the read in
+        # flight, and with 65536 that was up to 8 ms thrown away each time.
+        buf = np.empty(1 << 14, np.complex64)
         timeouts = 0
         while self._run:
             gen = self.gen
@@ -233,6 +293,9 @@ class SoapyRadio:
                 timeouts = 0
                 with self.cv:
                     if gen == self.gen:           # not from before a retune
+                        if self._t_tuned is not None:
+                            self.first_ms.append((time.monotonic() - self._t_tuned) * 1e3)
+                            self._t_tuned = None
                         self.q.append(buf[:sr.ret].copy())
                         self.qn += sr.ret
                         cap = int((self.fs or 8e6) * 0.5)
@@ -267,12 +330,15 @@ class SoapyRadio:
 
     def tune(self, hz):
         if hz != self.freq:                       # each change is an API update
+            t = time.monotonic()
             self.dev.setFrequency(self.RX, 0, hz)
             self.freq = hz
             with self.cv:                         # what is queued is the old frequency
                 self.gen += 1
                 self.q.clear()
                 self.qn = 0
+                self._t_tuned = time.monotonic()
+            self.tune_ms.append((self._t_tuned - t) * 1e3)
 
     def read(self, n):
         self._start()
@@ -448,9 +514,10 @@ def added_positions(enabled):
     """{group id: tuner positions it adds to a sweep of the other checked
     groups}, for the Bands tab. Overlapping and neighboring groups share
     positions, so a group's own count overstates what it costs."""
-    base = {i: len(plan_windows(channel_map(set(enabled) - {i}), 0)) for i in BY_ID}
-    full = {i: len(plan_windows(channel_map(set(enabled) | {i}), 0)) for i in BY_ID}
-    return {i: full[i] - base[i] for i in BY_ID}
+    enabled = set(enabled)
+    cur = len(plan_windows(channel_map(enabled), 0))
+    return {i: (cur - len(plan_windows(channel_map(enabled - {i}), 0)) if i in enabled
+                else len(plan_windows(channel_map(enabled | {i}), 0)) - cur) for i in BY_ID}
 
 def channel_snr_db(psd, freqs, chans, half_hz):
     """Mean power at each channel against the median bin, in dB."""
@@ -461,6 +528,23 @@ def channel_snr_db(psd, freqs, chans, half_hz):
     hi = np.maximum(hi, lo + 1)
     mean = (cs[hi] - cs[lo]) / (hi - lo)
     return 10 * np.log10((mean + 1e-30) / (floor + 1e-30)), floor
+
+
+def am_carrier(x, center, f, fs=SWEEP_FS):
+    """True if the IQ block x, tuned to center, holds a full AM carrier at f:
+    a line within 150 Hz of f well above its audio, with matching audio on
+    both sides. x is mixed so f sits at 0 Hz, averaged down by 64 and
+    transformed, 122 Hz per bin at 8 MS/s."""
+    n = len(x) // 64 * 64
+    y = x[:n] * np.exp(-2j * np.pi * (f - center) * np.arange(n) / fs)
+    y = y.reshape(-1, 64).mean(axis=1)
+    p = np.abs(np.fft.fftshift(np.fft.fft(y * np.hanning(len(y))))) ** 2
+    fr = np.fft.fftshift(np.fft.fftfreq(len(y), 64 / fs))
+    lo, hi = p[(fr >= -3000) & (fr <= -300)], p[(fr >= 300) & (fr <= 3000)]
+    carrier = p[np.abs(fr) <= 150].max()
+    audio = np.median(np.concatenate((lo, hi))) + 1e-30
+    sym = abs(10 * np.log10((lo.mean() + 1e-30) / (hi.mean() + 1e-30)))
+    return 10 * np.log10(carrier / audio) >= AM_CARRIER_DB and sym <= AM_SYMMETRY_DB
 
 
 def block_psd(x, fs, nfft):
@@ -475,7 +559,7 @@ def block_psd(x, fs, nfft):
 class Scanner:
     def __init__(self, radio, on_status=None, on_audio=None, on_log=None,
                  enabled=None, lockout_path=None, powered=True, settings_path=None,
-                 tap=None):
+                 tap=None, heard_path=None):
         self.radio = radio
         self.on_status = on_status or (lambda m: None)
         self.on_audio = on_audio or (lambda a: None)
@@ -498,6 +582,8 @@ class Scanner:
         self.powered = powered              # Play / Stop: the radio streams or not
         self.lockout_path = lockout_path
         self.lockouts = self._load_lockouts()
+        self.heard_path = heard_path
+        self.heard = self._load_heard()     # newest first
         self.skips = {}                     # f -> clock time the skip ends
         self.cmds = queue.Queue()
         self.clock = 0.0                    # seconds of samples read
@@ -516,14 +602,78 @@ class Scanner:
         self.last_window = None
         self.direction = 1                  # +1 scans up, -1 down
         self.seek = False                   # True: stop at the next signal and stay
+        self.look = None                    # a seek's look into a DC-mask blind spot
         self.pos = None                     # cursor in Hz; None = start of the list
 
     # -- lockouts ---------------------------------------------------------
     def _load_lockouts(self):
         if self.lockout_path and os.path.exists(self.lockout_path):
             with open(self.lockout_path) as fh:
-                return json.load(fh)
-        return [dict(d) for d in DEFAULT_LOCKOUTS]
+                return _tag_bands(json.load(fh), "mhz", 1e6)
+        return _tag_bands([dict(d) for d in DEFAULT_LOCKOUTS], "mhz", 1e6)
+
+    def _load_heard(self):
+        if self.heard_path and os.path.exists(self.heard_path):
+            with open(self.heard_path) as fh:
+                return _tag_bands(json.load(fh), "f", 1)
+        return []
+
+    def _save_heard(self):
+        if self.heard_path:
+            tmp = self.heard_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(self.heard, fh)
+            os.replace(tmp, self.heard_path)
+
+    def _import_heard(self, entries):
+        """Merge entries from a file by id; returns how many were usable."""
+        have = {h["id"]: h for h in self.heard}
+        n = 0
+        for e in entries if isinstance(entries, list) else []:
+            try:
+                f = int(round(float(e["f"])))
+                h = dict(id=str(e.get("id") or f"{e.get('utc', '')}-{f}"), f=f,
+                         utc=str(e.get("utc", "")), time=str(e.get("time", "")),
+                         group=str(e.get("group", "")), demod=str(e.get("demod", "")),
+                         seconds=float(e.get("seconds", 0)), peak=float(e.get("peak", 0)),
+                         why=str(e.get("why", "")), rejected=bool(e.get("rejected", False)),
+                         note=str(e.get("note", ""))[:NOTE_MAX], type="log")
+            except (KeyError, TypeError, ValueError):
+                continue
+            if h["id"] in have and not h["note"]:
+                h["note"] = have[h["id"]].get("note", "")   # keep a note made here
+            have[h["id"]] = h
+            n += 1
+        self.heard = _tag_bands(sorted(have.values(), key=lambda h: (h.get("utc", ""), h["id"]),
+                                       reverse=True)[:HEARD_MAX], "f", 1)
+        self._save_heard()
+        return n
+
+    def _import_lockouts(self, entries):
+        """Merge skip-list entries from a file; returns how many were usable."""
+        n = 0
+        lo_, hi_ = FREQ_RANGE_MHZ
+        for e in entries if isinstance(entries, list) else []:
+            try:
+                mhz = round(float(e["mhz"]), 4)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not lo_ <= mhz <= hi_:
+                continue
+            why = str(e.get("why", "Imported"))[:NOTE_MAX]
+            note = str(e.get("note", ""))[:NOTE_MAX]
+            cur = next((x for x in self.lockouts
+                        if abs(x["mhz"] - mhz) * 1e6 <= LOCKOUT_TOL_HZ), None)
+            if cur:
+                cur["why"] = why or cur["why"]
+                if note:
+                    cur["note"] = note
+            else:
+                self.lockouts.append(dict(mhz=mhz, why=why, **({"note": note} if note else {})))
+            n += 1
+        self.lockouts.sort(key=lambda d: d["mhz"])
+        self._save_lockouts()
+        return n
 
     def _load_settings(self):
         if self.settings_path and os.path.exists(self.settings_path):
@@ -542,6 +692,7 @@ class Scanner:
         return self.band_sq.get(band.get("id"), self.squelch_db)
 
     def _save_lockouts(self):
+        _tag_bands(self.lockouts, "mhz", 1e6)
         if self.lockout_path:
             with open(self.lockout_path, "w") as fh:
                 json.dump(self.lockouts, fh, indent=1)
@@ -634,6 +785,26 @@ class Scanner:
                 self._save_lockouts()
                 if self.locked and self.is_locked_out(self.locked["f"], skips=False):
                     self._release("locked out")
+        elif name == "lockout_note":
+            for lo in self.lockouts:
+                if abs(lo["mhz"] - float(kw["mhz"])) < 1e-6:
+                    lo["note"] = str(kw.get("note", ""))[:NOTE_MAX]
+            self._save_lockouts()
+        elif name == "lockout_import":
+            n = self._import_lockouts(kw.get("entries"))
+            self.on_log(dict(type="notice", text=f"Skip list: imported {n} of "
+                                                 f"{len(kw.get('entries') or [])} entries"))
+        elif name == "heard_note":
+            for h in self.heard:
+                if h["id"] == kw.get("id"):
+                    h["note"] = str(kw.get("note", ""))[:NOTE_MAX]
+                    self.on_log(dict(type="heard_note", id=h["id"], note=h["note"]))
+            self._save_heard()
+        elif name == "heard_import":
+            n = self._import_heard(kw.get("entries"))
+            self.on_log(dict(type="heard", entries=self.heard))
+            self.on_log(dict(type="notice", text=f"Heard: imported {n} of "
+                                                 f"{len(kw.get('entries') or [])} entries"))
         elif name == "unlockout":
             self.lockouts = [lo for lo in self.lockouts
                              if abs(lo["mhz"] - float(kw["mhz"])) > 1e-6]
@@ -641,11 +812,11 @@ class Scanner:
         self.status()
 
     def _known_in(self, c):
-        """Every group's channels within one window of center c, outside
-        the DC mask."""
+        """Indexes into KNOWN_F of every group's channels within one window
+        of center c, outside the DC mask."""
         lo, hi = np.searchsorted(KNOWN_F, [c - USABLE_HZ, c + USABLE_HZ], side="right")
-        f = KNOWN_F[lo:hi]
-        return [int(x) for x in f[np.abs(f - c) > DC_MASK_HZ]]
+        idx = np.arange(lo, hi)
+        return idx[np.abs(KNOWN_F[lo:hi] - c) > DC_MASK_HZ]
 
     def _replan(self):
         self.chan = channel_map(self.enabled)
@@ -742,48 +913,89 @@ class Scanner:
         self.radio.tune(c)
         self._skip(int(SETTLE_S * SWEEP_FS))
         x = self._read(NFFT * FRAMES)
+        # Retune to the next position now, so it settles while this one is
+        # analyzed; on a hit here the radio comes back. Only within a sweep
+        # and on the same antenna (a new plan or antenna means a fresh start).
+        ahead = None
+        nxt = self.win_i + self.direction
+        if 0 <= nxt < len(self.windows) and self.windows[nxt][1] == ant:
+            ahead = self.windows[nxt][0]
+            self.radio.tune(ahead)
+            self.center = ahead
         off, psd = block_psd(x, SWEEP_FS, NFFT)
         freqs = c + off
         # Measure every known channel in view, checked or not, so a signal
         # on an unchecked group's channel is seen where it peaks and does
         # not make a checked neighbor a few kHz away look like a hit.
         known = self._known_in(c)
-        fs_, ss_ = [], []
+        fa, ma = KNOWN_F[known], KNOWN_MODE[known]
+        sa = np.full(len(known), -np.inf)
         for mode in DET_HALF_HZ:
-            group = [f for f in known if OWNER[f]["mode"] == mode]
-            if group:
-                at = [f + DET_CENTER_HZ.get(mode, 0) for f in group]
-                snr, _ = channel_snr_db(psd, freqs, at, DET_HALF_HZ[mode])
-                fs_ += group
-                ss_ += list(snr)
-        order = np.argsort(fs_)
-        fa, sa = np.array(fs_)[order], np.array(ss_)[order]
+            sel = ma == mode
+            if sel.any():
+                sa[sel], _ = channel_snr_db(psd, freqs, fa[sel] + DET_CENTER_HZ.get(mode, 0),
+                                            DET_HALF_HZ[mode])
         # Only checked channels in this window can be stopped on.
         mine = set(chans)
-        sq = np.array([self.squelch_for(self.chan[int(f)]) if int(f) in mine else np.inf
-                       for f in fa])
+        bands = [KNOWN_BAND[k] for k in known]
+        sq = np.array([self.squelch_for(b) if b["id"] in self.enabled and int(f) in mine
+                       else np.inf for f, b in zip(fa, bands)])
+        # AM windows checked here: a sideband hit near one of their carriers
+        # is that AM station's sideband, and is left to the AM channel.
+        am_on = [b for b in BANDS if b["overlay"] and b["id"] in self.enabled]
         d = self.direction
         best = None
         for i in np.where(sa >= sq)[0]:
-            f, s = int(fa[i]), float(sa[i])
+            f, s, md, b = int(fa[i]), float(sa[i]), ma[i], bands[i]
             # A strong signal spills into the channels beside it. Count a hit
-            # only where it peaks, so a locked-out carrier does not light up
-            # its neighbors.
-            near = np.abs(fa - f) <= PEAK_HZ
+            # only where it peaks, among channels measured the same way, so a
+            # locked-out carrier does not light up its neighbors.
+            same = ma == md
+            near = same & (np.abs(fa - f) <= PEAK_MODE_HZ.get(md, PEAK_HZ))
             if s < sa[near].max() or self.is_locked_out(f):
                 continue
-            if sa[np.abs(fa - f) <= SPILL_HZ].max() - s >= SPILL_DB:
+            if sa[same & (np.abs(fa - f) <= SPILL_MODE_HZ.get(md, SPILL_HZ))].max() - s >= SPILL_DB:
                 continue                            # a stronger neighbor's spill
             if self.pos is not None and (f - self.pos) * d <= 0:
                 continue                            # behind the cursor
+            if b["overlay"] and b["mode"] == "AM" and not am_carrier(x, c, f):
+                continue                            # no carrier: sideband, not AM
+            if md in ("LSB", "USB") and any(
+                    o["lo"] * 1e6 - 6_000 <= f <= o["hi"] * 1e6 + 6_000 for o in am_on):
+                g = [h for h, o in OVERLAY_CHANNELS if o in am_on and abs(h - f) <= 6_000]
+                if any(am_carrier(x, c, h) for h in g):
+                    continue                        # an AM station's sideband
             # The next signal in the scan direction, not the strongest.
             if best is None or (f - best[0]) * d < 0:
-                best = (f, s)
+                best = (f, s, b)
         self.last_window = c
         self.sweep_acc += self.clock - t0
-        if not best:
+        # A seek means the next signal, but channels in this position's DC
+        # mask are only measured from the other parity's center, a sweep
+        # later. Those between the cursor and the next hit (or the end of
+        # this position) are looked at first, from the shifted center; then
+        # this position is read again. A look is never itself looked past.
+        looking = self.windows[self.win_i] is self.look
+        blind = [] if not self.seek or looking else sorted(
+            f for f, b in self.chan.items()
+            if b["antenna"] == ant and abs(f - c) <= DC_MASK_HZ
+            and (self.pos is None or (f - self.pos) * d > 0)
+            and (best is None or (f - best[0]) * d < 0)
+            and not self.is_locked_out(f))
+        if blind:
+            self.look = (c + SHIFT_HZ if self.parity == 0 else c - SHIFT_HZ, ant, blind)
+            if d > 0:
+                self.windows.insert(self.win_i, self.look)      # this one follows it
+            else:
+                self.windows.insert(self.win_i + 1, self.look)
+                self.win_i += 1
+            best = None
+        elif not best:
             # Nothing ahead in this window: move the cursor past it.
-            self.pos = max(chans) if d > 0 else min(chans)
+            pos = max(chans) if d > 0 else min(chans)
+            if self.pos is not None:                # after a look, never back
+                pos = max(pos, self.pos) if d > 0 else min(pos, self.pos)
+            self.pos = pos
             self.win_i += d
             if not 0 <= self.win_i < len(self.windows):
                 self.last_sweep_s = round(self.sweep_acc, 2)
@@ -794,6 +1006,10 @@ class Scanner:
                 self.pos = None
                 self._seat()
         if best:
+            if ahead is not None:                   # back to where the hit was
+                self.radio.tune(c)
+                self.center = c
+                self._skip(int(SETTLE_S * SWEEP_FS))
             self._lock(*best)
         self.status()
 
@@ -819,6 +1035,7 @@ class Scanner:
                            hold=self.holds + 1,
                            start=self.clock, last_open=self.clock, last_audio=self.clock,
                            wall=time.strftime("%H:%M:%S"), manual=manual,
+                           utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                            park=manual or self.seek,
                            demod=ChannelDemod(fs, off, band["mode"]))
         check = not manual and band["mode"] == "NFM" and (self.noise_sq or self.p25_skip)
@@ -903,7 +1120,7 @@ class Scanner:
             # burst at the same level, so leave them too, or the scanner
             # stops on each in turn (5 kHz steps on 2 m).
             lo, hi = np.searchsorted(KNOWN_F, [L["f"] - PEAK_HZ, L["f"] + PEAK_HZ + 1])
-            for g in KNOWN_F[lo:hi]:
+            for g in set(KNOWN_F[lo:hi]):
                 self.skips[int(g)] = self.clock + NOISE_SKIP_S
             self._release("no FM quieting (noise or digital)")
             return True
@@ -917,11 +1134,18 @@ class Scanner:
     def _release(self, why):
         L = self.locked
         log = dict(type="log", time=L["wall"], f=L["f"], group=L["band"]["group"],
+                   band=L["band"]["id"],
                    demod=L["band"]["mode"],
                    seconds=round(L["last_open"] - L["start"], 1),
-                   peak=round(L["peak"], 1), why=why)
+                   peak=round(L["peak"], 1), why=why,
+                   utc=L["utc"], id=f"{L['utc']}-{L['f']}-{L['hold']}",
+                   # Released by the noise or P25 check before it was heard.
+                   rejected=L["q"] is not None and not L["admitted"], note="")
         if self.tap:
             self.tap.end(L, log)
+        self.heard.insert(0, log)
+        del self.heard[HEARD_MAX:]
+        self._save_heard()
         self.on_log(log)
         self.locked = None
         self.pos = L["f"]

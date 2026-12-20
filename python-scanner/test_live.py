@@ -191,6 +191,9 @@ def test_retune_storm_like_a_real_sweep(radio):
     print(f"\n  {len(per)} positions: median {np.median(per) * 1e3:.0f} ms, "
           f"max {per.max() * 1e3:.0f} ms ({sample_s * 1e3:.0f} ms of that is sampling); "
           f"sweeps {', '.join(f'{s:.2f}' for s in sweeps)} s")
+    t, first = np.array(radio.tune_ms), np.array(radio.first_ms)
+    print(f"  setFrequency blocks median {np.median(t):.1f} ms, max {t.max():.1f} ms; "
+          f"first new block after it median {np.median(first):.1f} ms, max {first.max():.1f} ms")
     FOUND["sweep_s"] = float(np.median(sweeps))
     assert per.max() < 2.0
 
@@ -223,6 +226,40 @@ def test_fm_broadcast_station_plays(radio):
     rms = float(np.sqrt(np.mean(a ** 2)))
     print(f"  2 s of audio, rms {rms:.3f} (75 kHz deviation = 1.0)")
     assert rms > 0.02, "station found but the audio is silent"
+
+
+def test_settle_after_retune(radio):
+    """How long after setFrequency returns before the samples are the new
+    frequency's. SETTLE_S discards that much after every retune; measured
+    here, by hopping between a position holding the strongest FM station
+    and one without it and watching the station's power appear."""
+    from scanner import SETTLE_S, SWEEP_BW, SWEEP_FS
+    f = FOUND.get("fm_hz")
+    if f is None:
+        pytest.skip("needs the FM station from test_fm_broadcast_station_plays")
+    on, off = f - 1_000_000, f + 5_000_000           # station at +1 MHz; far outside
+    radio.configure(SWEEP_FS, SWEEP_BW, "Tuner 2 50 ohm")
+    slice_n = SWEEP_FS // 1000                       # 1 ms
+    win = np.hanning(slice_n)
+    k = int(round(1_000_000 / SWEEP_FS * slice_n))   # the station's FFT bin, 1 kHz bins
+    settle = []
+    for _ in range(12):
+        radio.tune(off)
+        radio.read(SWEEP_FS // 50)
+        radio.tune(on)
+        x = radio.read(SWEEP_FS // 25).reshape(-1, slice_n)          # 40 ms, by the ms
+        spec = np.abs(np.fft.fft(x * win, axis=1)) ** 2
+        p = 10 * np.log10(spec[:, k - 100:k + 101].sum(axis=1) + 1e-20)   # +/-100 kHz
+        steady = np.median(p[-10:])
+        ok = np.where(p >= steady - 3)[0]
+        # The first millisecond from which the station stays within 3 dB.
+        first = next((int(i) for i in ok if np.all(p[i:] >= steady - 3)), len(p))
+        settle.append(first)
+    settle = np.array(settle)
+    print(f"\n  settle after setFrequency returns: median {np.median(settle):.0f} ms, "
+          f"max {settle.max()} ms (SETTLE_S is {SETTLE_S * 1e3:.0f} ms)")
+    FOUND["settle_ms"] = int(settle.max())
+    assert settle.max() < 40, "the station never appeared; is the antenna on tuner 2?"
 
 
 # -- the app, as a separate process, watched from outside -------------------
