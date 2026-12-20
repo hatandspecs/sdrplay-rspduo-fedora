@@ -224,47 +224,24 @@ Gqrx works through the same driver as a second SoapySDR receiver:
 ```
 
 The full run builds the conda env `sdrplay_rspduo` and its own copy of
-the driver, for the Python programs below. Python opens the
+the driver, for Python programs such as SDRScannerPy. Python opens the
 radio only when the device string names the RSPduo mode:
 `driver=sdrplay,mode=ST` for a single tuner. Plain `driver=sdrplay`
 fails with `SoapySDR::Device::make() no match`. So does SoapySDR when
 `CONDA_PREFIX` names another env, because it looks for its driver
-there; `python-scanner/soapy_env.py` corrects that for the programs below.
+there; SDRScannerPy's `soapy_env.py` corrects that for its programs.
 `diagnose_soapy_python.sh` checks enumeration and opening step by step.
 
-## Python: reading the radio directly
+## Python: the scanner and FM radio moved to SDRScannerPy
 
-Two programs in `python-scanner/` take raw IQ samples from the RSPduo through
-SoapySDR and do the signal processing themselves, with NumPy and
-`scipy.signal`. Close SDR++ first: only one program can hold the radio.
-
-| Program | What it does |
-|---|---|
-| `scanner_server.py` | Band scanner with a web page at http://127.0.0.1:8074/: check the groups to sweep, type a frequency to go to it, and scan up or down with transport buttons |
-| `fm_radio.py` | FM broadcast receiver in the terminal: type a frequency to retune |
-
-Scanner:
-
-```bash
-cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python scanner_server.py
-```
-
-Scanner on the simulator, no radio:
-
-```bash
-cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python scanner_server.py --source sim
-```
-
-FM radio:
-
-```bash
-cd ~/git_repos/sdrplay-rspduo-fedora/python-scanner && ~/.conda/envs/sdrplay_rspduo/bin/python fm_radio.py 93.7
-```
-
-`python-scanner/README.md` covers both programs: the scanner page and
-its controls, the group list, how sweeping and listening work, saved
-state, the experimental voice and music detection, and the two test
-tiers (simulator, and `RSPDUO_LIVE=1` on the radio).
+The Python band scanner (`scanner_server.py`, a web page) and terminal FM
+radio (`fm_radio.py`) that read the RSPduo directly through SoapySDR
+lived in `python-scanner/` here until 2026-12-20. They are now their own
+repository, [SDRScannerPy](https://github.com/hatandspecs/SDRScannerPy),
+with their history. They still run in this repository's conda env
+`sdrplay_rspduo`, which holds the SoapySDRPlay3 driver module that
+`install_sdrplay_fedora.sh` builds, so install here first; SDRScannerPy's
+README has the commands.
 
 ## Ready-made receivers: SDR++ and Gqrx
 
@@ -300,8 +277,7 @@ string `soapy=0,driver=sdrplay`.
 | `sdrpp_enable_soapy.sh` | Adds the SoapySDR source to SDR++'s config, which Fedora's default config leaves out |
 | `install_sdr_apps_fedora.sh` | Installs SoapySDR and SDR++ from Fedora and builds the SoapySDR driver for the system SoapySDR |
 | `sdrplay_selftest.c` | C test against the SDRplay API: version, device list, single-tuner then dual-tuner streaming, sample rates, dropped data, bias-T off |
-| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, numpy, scipy, aiohttp |
-| `python-scanner/` | FM radio and band scanner reading the radio directly, with tests; its own `README.md` |
+| `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, and the Python packages SDRScannerPy runs on (numpy, scipy, aiohttp, ai-edge-litert) |
 | `docs/` | My own notes: [fedora-usb.md](docs/fedora-usb.md) |
 | `refs/` | SDRplay's documents and Linux API installer (gitignored; table below) |
 | `build/` | Created by the install script: SoapySDRPlay3 source and the compiled self-test |
@@ -325,7 +301,7 @@ with the upload prefix removed.
 ## The software stack
 
 ```
-SDR++  (Fedora sdrpp)                    Python  (conda env, deferred)
+SDR++  (Fedora sdrpp)                    SDRScannerPy  (conda env)
    |                                        |
 SoapySDR  (Fedora, open source)          SoapySDR  (conda env)
    |                                        |

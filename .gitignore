@@ -3,8 +3,3 @@ __pycache__/
 .pytest_cache/
 # Vendor documents and the SDRplay installer: not redistributed
 refs/
-python-scanner/scanner_lockouts.json
-python-scanner/scanner_settings.json
-python-scanner/scanner_heard.json
-python-scanner/models/
-python-scanner/recordings/

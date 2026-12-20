@@ -1,6 +1,7 @@
 # Conda environment for the RSPduo tools in this folder:
 #   install_sdrplay_fedora.sh builds the SoapySDRPlay3 module into it, and
-#   the Python programs in python-scanner/ (FM radio, band scanner) run in it.
+#   SDRScannerPy (the band scanner and FM radio, moved out of this
+#   repository on 2026-12-20) runs in it.
 # The SDRplay API itself is installed system-wide by SDRplay's installer
 # (its service runs as root under systemd); everything else lives here.
 #
@@ -13,7 +14,7 @@ dependencies:
   - soapysdr          # library, SoapySDRUtil and the Python bindings
   - numpy
   - scipy
-  - aiohttp           # the scanner's web page
+  - aiohttp           # SDRScannerPy's web page
   - cmake
   - make
   - cxx-compiler
@@ -21,6 +22,6 @@ dependencies:
   - git
   - pip
   - pip:
-      # Only for scanner_server.py --experimental-classify (YAMNet voice and
-      # music detection). The model itself comes from python-scanner/fetch_yamnet.sh.
+      # Only for SDRScannerPy's --experimental-classify (YAMNet voice and
+      # music detection). The model comes from its fetch_yamnet.sh.
       - ai-edge-litert==2.5.0
