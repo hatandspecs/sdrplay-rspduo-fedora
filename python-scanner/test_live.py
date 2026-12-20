@@ -146,10 +146,13 @@ def test_stream_delivers_8_msps(radio):
     x = radio.read(SWEEP_FS * 2)
     dt = time.monotonic() - t0
     rate = len(x) / dt
-    peak = float(np.max(np.abs(x)))
-    print(f"\n  read {len(x)} samples in {dt:.2f} s = {rate / 1e6:.2f} MS/s; peak |x| {peak:.3f}")
+    # I and Q are each limited to +/-1, so |x| of a clean sample can reach
+    # 1.41; clipping is either component at full scale.
+    peak = float(max(np.max(np.abs(x.real)), np.max(np.abs(x.imag))))
+    print(f"\n  read {len(x)} samples in {dt:.2f} s = {rate / 1e6:.2f} MS/s; "
+          f"peak I/Q {peak:.3f}, peak |x| {float(np.max(np.abs(x))):.3f}")
     assert 0.85 * SWEEP_FS < rate < 1.15 * SWEEP_FS
-    assert 1e-5 < peak < 1.0, "samples all zero or clipping"
+    assert 1e-5 < peak < 0.999, "samples all zero or clipping"
 
 
 def test_clock_harmonic_is_seen_through_the_channelizer(radio):
@@ -239,6 +242,10 @@ def test_settle_after_retune(radio):
         pytest.skip("needs the FM station from test_fm_broadcast_station_plays")
     on, off = f - 1_000_000, f + 5_000_000           # station at +1 MHz; far outside
     radio.configure(SWEEP_FS, SWEEP_BW, "Tuner 2 50 ohm")
+    # AGC off for this test: it re-adjusts the gain 11 to 39 ms after 3 of 4
+    # retunes, 3 to 9 dB (2026-12-20; 0 of 200 with it off), which this
+    # measurement would read as the tuner settling late.
+    radio.dev.setGainMode(radio.RX, 0, False)
     slice_n = SWEEP_FS // 1000                       # 1 ms
     win = np.hanning(slice_n)
     k = int(round(1_000_000 / SWEEP_FS * slice_n))   # the station's FFT bin, 1 kHz bins
@@ -257,7 +264,9 @@ def test_settle_after_retune(radio):
         settle.append(first)
     settle = np.array(settle)
     print(f"\n  settle after setFrequency returns: median {np.median(settle):.0f} ms, "
-          f"max {settle.max()} ms (SETTLE_S is {SETTLE_S * 1e3:.0f} ms)")
+          f"max {settle.max()} ms (SETTLE_S is {SETTLE_S * 1e3:.0f} ms); "
+          f"by trial {settle.tolist()}")
+    radio.dev.setGainMode(radio.RX, 0, True)         # as the scanner runs it
     FOUND["settle_ms"] = int(settle.max())
     assert settle.max() < 40, "the station never appeared; is the antenna on tuner 2?"
 
@@ -326,9 +335,12 @@ async def _drive(found):
             assert hello.get("powered") is False
             await cmd(cmd="power", on=True)
 
-            # Tune by hand to the radio's own 144.000 MHz carrier.
-            await cmd(cmd="tune", mhz=144.0)
-            d, _ = await until(lambda d: d.get("mode") == "locked" and d.get("f") == 144_000_000
+            # Tune by hand to the radio's own 168.000 MHz carrier (7 x 24 MHz),
+            # in VHF high band, so it plays in NFM. 144.000 is in the 2 m CW
+            # group since 2026-12-20, and USB listens above the dial, so a
+            # carrier exactly on it reads near zero there.
+            await cmd(cmd="tune", mhz=168.0)
+            d, _ = await until(lambda d: d.get("mode") == "locked" and d.get("f") == 168_000_000
                                and d.get("snr", 0) > 6, 5)
             res["harmonic"] = d and round(d["snr"], 1)
 
@@ -370,7 +382,7 @@ def test_app_end_to_end():
         cpu = (proc_cpu_s(app.p.pid) - cpu0) / (time.monotonic() - t0)
         rss = proc_rss_mb(app.p.pid)
         assert app.p.poll() is None, "server exited during the test:\n" + app.text()[-2000:]
-        print(f"\n  hello from {res['radio']}; 144.000 MHz locked at {res['harmonic']} dB")
+        print(f"\n  hello from {res['radio']}; 168.000 MHz locked at {res['harmonic']} dB")
         f, demod, rms, n = res["fm"]
         print(f"  {f / 1e6:.1f} MHz in {demod}: {n / 25000:.1f} s of audio sent, rms {rms:.3f}")
         print(f"  sweep: {res['sweep_wall_s'] and round(res['sweep_wall_s'], 2)} s wall, "
@@ -378,7 +390,7 @@ def test_app_end_to_end():
         print(f"  server CPU {cpu * 100:.0f}% of one core, RSS {rss:.0f} MB")
         print(f"  overflows (listening, sweeping): {res.get('ovf')}")
         assert res["radio"] == "RSPduo"
-        assert res["harmonic"], "manual tune to 144.000 never locked"
+        assert res["harmonic"], "manual tune to 168.000 never locked"
         assert demod == "WFM" and n > 25000 * 2 and rms > 0.005
         assert res["sweep_wall_s"], "no three full sweeps within 60 s"
         assert not res.get("errors"), res.get("errors")

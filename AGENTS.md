@@ -177,6 +177,25 @@ renamed later, at the user's decision.
   one is analyzed, and `SETTLE_S` is 10 ms against a measured settle of
   at most 5 ms (`test_settle_after_retune`, 2026-12-19). Sweep 1.34 s
   to 0.8 s. Re-measure before lowering `SETTLE_S` further.
+- **The AGC moves the gain after most retunes** (2026-12-20): 3 to 9 dB,
+  starting 11 to 39 ms after `setFrequency`, in 152 of 200 retunes with
+  AGC on and 0 of 200 with it off. `test_settle_after_retune` turns AGC
+  off to measure the tuner alone (settle at most 6 ms). A sweep reads at
+  10 to 18 ms, so a few reads straddle a step. Measured the same day
+  (100 retunes per case, read at 10 ms and again at 60 ms on the same
+  retune): on the FM broadcast window the SNR differs by a median 0.03
+  dB, 5-95% within 1.5 dB, and 700 of 700 detections agree, AGC on or
+  off. So the sweep does not wait for the AGC. The lagging gain shows as
+  a higher peak at 10 ms (0.49 of full scale against 0.15 at 60 ms), well
+  short of clipping. On VHF high the two reads disagree both ways and as
+  much with AGC off: that is bursty traffic, not gain. With AGC off the
+  peak was 0.06 and VHF high gave 23 detections against 91 with it on;
+  the runs were minutes apart, so unconfirmed, but do not switch to
+  fixed gain without checking it costs no weak signals.
+- **`test_app_end_to_end` tunes 168.000 MHz**, not 144.000: 144.000 is in
+  the 2 m CW group (USB), which listens above the dial, so a bare
+  carrier on the dial reads near zero there. Correct behavior, stale
+  test.
 - **The band plan is `python-scanner/bands.json`** (2026-12-20), or the
   file `SCANNER_BANDS` names; `bands.py` only loads, checks and answers
   ownership. Edit groups there, not in Python. Field reference: README,
