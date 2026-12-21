@@ -229,19 +229,42 @@ radio only when the device string names the RSPduo mode:
 `driver=sdrplay,mode=ST` for a single tuner. Plain `driver=sdrplay`
 fails with `SoapySDR::Device::make() no match`. So does SoapySDR when
 `CONDA_PREFIX` names another env, because it looks for its driver
-there; SDRScannerPy's `soapy_env.py` corrects that for its programs.
+there; `python/soapy_env.py` corrects that for programs that import it.
 `diagnose_soapy_python.sh` checks enumeration and opening step by step.
 
-## Python: the scanner and FM radio moved to SDRScannerPy
+## Python: driving the radio directly
 
-The Python band scanner (`scanner_server.py`, a web page) and terminal FM
-radio (`fm_radio.py`) that read the RSPduo directly through SoapySDR
-lived in `python-scanner/` here until 2026-12-20. They are now their own
-repository, [SDRScannerPy](https://github.com/hatandspecs/SDRScannerPy),
-with their history. They still run in this repository's conda env
-`sdrplay_rspduo`, which holds the SoapySDRPlay3 driver module that
-`install_sdrplay_fedora.sh` builds, so install here first; SDRScannerPy's
-README has the commands.
+`python/fm_radio.py` is a broadcast FM receiver in under 200 lines,
+written as an example of reading the RSPduo from Python with nothing in
+between: SoapySDR hands it raw complex samples, numpy and scipy
+demodulate them, and `aplay` plays the audio. It shows the pieces any
+such program needs: opening the radio by device string, setting the
+sample rate, bandwidth, antenna and gain, tuning off the station so the
+radio's DC spike misses it, and reading the stream in blocks.
+
+Close SDR++ first, since only one program can hold the radio, then:
+
+```bash
+cd ~/git_repos/sdrplay-rspduo-fedora/python && ~/.conda/envs/sdrplay_rspduo/bin/python fm_radio.py 93.7
+```
+
+While it plays, type a frequency in MHz and Enter to retune, or `q` to
+quit. `--antenna "Tuner 1 50 ohm"` picks the other input.
+
+`python/soapy_env.py` is imported before SoapySDR. It points SoapySDR at
+this env's driver (see the `no match` note above) and keeps the driver's
+log, which includes the radio's serial number, out of the terminal.
+`python/test_fm_radio.py` checks the demodulator on a synthetic station,
+no radio needed:
+
+```bash
+cd ~/git_repos/sdrplay-rspduo-fedora/python && ~/.conda/envs/sdrplay_rspduo/bin/python -m pytest -q test_fm_radio.py
+```
+
+A full program built the same way is
+[SDRScannerPy](https://github.com/hatandspecs/SDRScannerPy), a band
+scanner with a desktop window, in its own repository. It runs in this
+repository's conda env, so install here first.
 
 ## Ready-made receivers: SDR++ and Gqrx
 
@@ -278,6 +301,7 @@ string `soapy=0,driver=sdrplay`.
 | `install_sdr_apps_fedora.sh` | Installs SoapySDR and SDR++ from Fedora and builds the SoapySDR driver for the system SoapySDR |
 | `sdrplay_selftest.c` | C test against the SDRplay API: version, device list, single-tuner then dual-tuner streaming, sample rates, dropped data, bias-T off |
 | `environment.yaml` | Conda env `sdrplay_rspduo`: SoapySDR, compilers, cmake, and the Python packages SDRScannerPy runs on (numpy, scipy, aiohttp, ai-edge-litert) |
+| `python/` | `fm_radio.py`, an FM receiver reading the radio straight from Python; `soapy_env.py`; a test |
 | `docs/` | My own notes: [fedora-usb.md](docs/fedora-usb.md) |
 | `refs/` | SDRplay's documents and Linux API installer (gitignored; table below) |
 | `build/` | Created by the install script: SoapySDRPlay3 source and the compiled self-test |

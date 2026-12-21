@@ -22,7 +22,8 @@ renamed later, at the user's decision.
 | `install_sdr_apps_fedora.sh` | SoapySDR and SDR++ from dnf (Gqrx dropped 2026-12-19: one program for first light), the system SoapySDR driver, tests |
 | `docs/fedora-usb.md` | What `lsusb` shows for the radio and how to read it |
 | `refs/` | Vendor PDFs and the API installer; gitignored |
-| `~/git_repos/SDRScannerPy` | The Python band scanner and FM radio, moved out 2026-12-20; its own AGENTS.md |
+| `python/fm_radio.py` | Example: FM broadcast receiver reading the radio directly through SoapySDR |
+| `~/git_repos/SDRScannerPy` | The Python band scanner, moved out 2026-12-20; its own AGENTS.md |
 
 ## Where it stands (2026-12-19)
 
@@ -54,7 +55,10 @@ renamed later, at the user's decision.
   own repository SDRScannerPy (`~/git_repos/SDRScannerPy`, GitHub
   `hatandspecs/SDRScannerPy`, private), extracted with `git filter-repo`
   so their history went with them. Their notes, tests and to-dos live
-  there. They still run in this repository's conda env `sdrplay_rspduo`,
+  there. `fm_radio.py` came back on 2026-12-20, to `python/` with its own
+  copy of `soapy_env.py` and its test, as the concise direct-control
+  example; SDRScannerPy is only the scanner now. Both run in this
+  repository's conda env `sdrplay_rspduo`,
   since that is where the SoapySDRPlay3 module is built: keep its
   Python packages (numpy, scipy, aiohttp, ai-edge-litert) in
   `environment.yaml` while that holds.
@@ -79,9 +83,9 @@ renamed later, at the user's decision.
 - **Conda SoapySDR finds its driver through `$CONDA_PREFIX`**, not its
   own prefix, and ignores `SOAPY_SDR_ROOT`. `~/.conda/envs/sdrplay_rspduo/bin/python`
   run by path from `(base)` loads no sdrplay module and gives the same
-  "no match" error, even with `mode=ST`. SDRScannerPy's `soapy_env.py` sets
-  `CONDA_PREFIX` to `sys.prefix`; both programs import it before
-  SoapySDR. `conda run` and `conda activate` need no help.
+  "no match" error, even with `mode=ST`. `soapy_env.py` (in `python/`, and
+  a copy in SDRScannerPy) sets `CONDA_PREFIX` to `sys.prefix`; every
+  program imports it before SoapySDR. `conda run` and `conda activate` need no help.
 - **The sdrplay driver logs the serial at INFO** on every open and tuner
   swap (`SerNo: ...`). `soapy_env.py` sets the SoapySDR log level to
   WARNING. Any new program must import it, or terminal captures pasted

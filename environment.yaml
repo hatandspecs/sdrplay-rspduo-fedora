@@ -1,7 +1,7 @@
 # Conda environment for the RSPduo tools in this folder:
 #   install_sdrplay_fedora.sh builds the SoapySDRPlay3 module into it, and
-#   SDRScannerPy (the band scanner and FM radio, moved out of this
-#   repository on 2026-12-20) runs in it.
+#   python/fm_radio.py and SDRScannerPy (the band scanner, its own
+#   repository since 2026-12-20) run in it.
 # The SDRplay API itself is installed system-wide by SDRplay's installer
 # (its service runs as root under systemd); everything else lives here.
 #
